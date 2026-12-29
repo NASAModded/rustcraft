@@ -1,7 +1,8 @@
 //! Chunk storage, 1.21.1 "Chunk Data and Update Light" (0x27) decoding and light updates (0x2A).
 
 use crate::mc::proto::Reader;
-use crate::nbt::skip_network_nbt;
+use crate::nbt::{parse_network_nbt, skip_network_nbt};
+use crate::world::signs::{parse_sign_nbt, SignEntity};
 use anyhow::{bail, Context, Result};
 
 pub const CS: usize = 16;
@@ -330,6 +331,8 @@ pub struct DecodedChunk {
     pub parsed_sections: usize,
     pub light_ok: bool,
     pub leftover_bytes: usize,
+    /// Sign block entities decoded from the chunk's block-entity list (world coordinates).
+    pub signs: Vec<((i32, i32, i32), SignEntity)>,
 }
 
 /// Decode `level_chunk_with_light` payload (after packet id).
@@ -350,13 +353,32 @@ pub fn decode_chunk_packet(data: &[u8], min_y: i32, height: i32) -> Result<Decod
             chunk.sections[i] = sec;
         }
     }
-    // Block entities (only advanced past; block entity data is not rendered yet).
+    // Block entities: keep sign text, skip everything else.
+    let mut signs: Vec<((i32, i32, i32), SignEntity)> = Vec::new();
     let mut light_ok = false;
     let mut leftover = 0usize;
     if let Ok(n_be) = r.varint() {
         let mut be_ok = n_be >= 0 && n_be < 100_000;
         for _ in 0..n_be.max(0) {
-            if r.u8().is_err() || r.i16().is_err() || r.varint().is_err() || skip_network_nbt(&mut r).is_err() {
+            let (Ok(local_xz), Ok(be_y), Ok(type_id)) = (r.u8(), r.i16(), r.varint()) else {
+                be_ok = false;
+                break;
+            };
+            if type_id == 7 || type_id == 8 {
+                // minecraft:sign (7) / minecraft:hanging_sign (8) in the 1.21.1 block_entity_type registry.
+                match parse_network_nbt(&mut r) {
+                    Ok(nbt) => {
+                        let lx = ((local_xz >> 4) & 15) as i32;
+                        let lz = (local_xz & 15) as i32;
+                        let pos = (cx * 16 + lx, be_y as i32, cz * 16 + lz);
+                        signs.push((pos, parse_sign_nbt(&nbt, type_id == 8)));
+                    }
+                    Err(_) => {
+                        be_ok = false;
+                        break;
+                    }
+                }
+            } else if skip_network_nbt(&mut r).is_err() {
                 be_ok = false;
                 break;
             }
@@ -380,6 +402,7 @@ pub fn decode_chunk_packet(data: &[u8], min_y: i32, height: i32) -> Result<Decod
         parsed_sections,
         light_ok,
         leftover_bytes: leftover,
+        signs,
     })
 }
 

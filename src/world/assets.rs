@@ -347,6 +347,14 @@ impl Assets {
         texture_paths.insert("entity/chest/normal".into());
         texture_paths.insert("entity/chest/trapped".into());
         texture_paths.insert("entity/chest/ender".into());
+        // Sign / hanging-sign entity texture sheets (used by the synthetic sign models).
+        for wood in ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo", "crimson", "warped"] {
+            for path in [format!("entity/signs/{wood}"), format!("entity/signs/hanging/{wood}")] {
+                if all_names.contains(&format!("assets/minecraft/textures/{path}.png")) {
+                    texture_paths.insert(path);
+                }
+            }
+        }
         let mut layer_paths: Vec<String> = texture_paths.into_iter().collect();
         layer_paths.sort();
         let capacity = (ATLAS_COLS * ATLAS_COLS) as usize;
@@ -706,6 +714,23 @@ impl Assets {
                 block: block_idx,
             };
         }
+        // Signs are drawn by a block-entity renderer in vanilla (their block model only has a
+        // particle texture). Build the board/post geometry from the sign texture sheet so signs
+        // render properly, occlude text correctly and cast shadows.
+        if block_name.ends_with("_sign") {
+            if let Some(quads) = self.sign_quads(&block_name, &props) {
+                return BakedState {
+                    quads,
+                    is_opaque: false,
+                    is_full_cube: false,
+                    is_water: false,
+                    is_air: false,
+                    emissive: false,
+                    is_cross: false,
+                    block: block_idx,
+                };
+            }
+        }
         let mut defs: Vec<ModelDef> = Vec::new();
         if let Some(bs) = self.blockstates.get(&block_name) {
             resolve_blockstate(bs, &props, &mut defs);
@@ -765,6 +790,84 @@ impl Assets {
 
     /// Loads an item sprite for HUD rendering from the vanilla `textures/item` or
     /// `textures/block` folders (or from an item model's layer0 texture).
+    /// Synthesizes vanilla SignBlockEntityRenderer geometry for 1.21.1 sign blocks (standing,
+    /// wall, ceiling-hanging, wall-hanging) using the wood's entity sign texture sheet.
+    fn sign_quads(&self, block_name: &str, props: &[(&str, &str)]) -> Option<Vec<BakedQuad>> {
+        let (wood, variant) = if let Some(w) = block_name.strip_suffix("_wall_hanging_sign") {
+            (w, "wall_hanging")
+        } else if let Some(w) = block_name.strip_suffix("_hanging_sign") {
+            (w, "hanging")
+        } else if let Some(w) = block_name.strip_suffix("_wall_sign") {
+            (w, "wall")
+        } else if let Some(w) = block_name.strip_suffix("_sign") {
+            (w, "standing")
+        } else {
+            return None;
+        };
+        let hanging = variant == "hanging" || variant == "wall_hanging";
+        let wall = variant == "wall" || variant == "wall_hanging";
+        let tex_path = if hanging { format!("entity/signs/hanging/{wood}") } else { format!("entity/signs/{wood}") };
+        let layer = self.texture_layer(&tex_path);
+        if layer == self.missing_layer {
+            return None;
+        }
+        let facing = props.iter().find(|(k, _)| *k == "facing").map(|(_, v)| *v).unwrap_or("south");
+        let rot_deg = if wall {
+            match facing {
+                "south" => 0.0,
+                "west" => 90.0,
+                "north" => 180.0,
+                "east" => 270.0,
+                _ => 0.0,
+            }
+        } else {
+            props.iter().find(|(k, _)| *k == "rotation").and_then(|(_, v)| v.parse::<f32>().ok()).unwrap_or(0.0) * 22.5
+        };
+        let (y0, extra, scale) = if hanging {
+            (0.9375f32, [0.0f32, -0.3125, 0.0], 1.0f32)
+        } else if wall {
+            (0.5f32, [0.0f32, -0.3125, -0.4375], 2.0 / 3.0)
+        } else {
+            (0.5f32, [0.0f32, 0.0, 0.0], 2.0 / 3.0)
+        };
+        // Model-space cuboids in entity-model pixels: (min, max, texture u, v). Matches vanilla
+        // SignBlockEntityRenderer.getTexturedModelData and HangingSignBlockEntityRenderer.
+        let boxes: &[([f32; 3], [f32; 3], f32, f32)] = if hanging {
+            &[
+                ([-7.0, 0.0, -1.0], [7.0, 10.0, 1.0], 0.0, 12.0),
+                ([-8.0, -6.0, -2.0], [8.0, -4.0, 2.0], 0.0, 0.0),
+            ]
+        } else {
+            &[
+                ([-12.0, -14.0, -1.0], [12.0, -2.0, 1.0], 0.0, 0.0),
+                ([-1.0, -2.0, -1.0], [1.0, 12.0, 1.0], 0.0, 14.0),
+            ]
+        };
+        let a = (-rot_deg).to_radians();
+        let (sa, ca) = a.sin_cos();
+        let mut out = Vec::new();
+        for (mn, mx, tu, tv) in boxes {
+            let mut tmp: Vec<BakedQuad> = Vec::new();
+            push_tex_cube_quads_wh(&mut tmp, self, layer, *mn, *mx, *tu, *tv, 64.0, 32.0);
+            for q in tmp.iter_mut() {
+                for p in q.pos.iter_mut() {
+                    let px = p[0] * 16.0;
+                    let py = p[1] * 16.0;
+                    let pz = p[2] * 16.0;
+                    // Vanilla: translate(0.5, y0, 0.5) * rotY(-deg) * translate(extra) * scale(S, -S, -S) * (px/16)
+                    let lx = extra[0] + px * scale / 16.0;
+                    let ly = extra[1] - py * scale / 16.0;
+                    let lz = extra[2] - pz * scale / 16.0;
+                    let rx = lx * ca + lz * sa;
+                    let rz = -lx * sa + lz * ca;
+                    *p = [0.5 + rx, y0 + ly, 0.5 + rz];
+                }
+            }
+            out.extend(tmp);
+        }
+        Some(out)
+    }
+
     /// Samples a pixel from a 32x32 atlas tile (u,v in 0..1, v down).
     fn sample_layer(&self, layer: u32, u: f32, v: f32) -> [u8; 4] {
         let col = layer % ATLAS_COLS;
@@ -1243,6 +1346,45 @@ fn push_tex_cube_quads(
         out.push(BakedQuad { pos, uv, layer, cull: None, tint: TintKind::None });
     };
     // Ordering matches `face_vertices`: down, up, north (-Z), south (+Z), west (-X), east (+X).
+    push(tu + d + w, tv, w, d, [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]);
+    push(tu + d, tv, w, d, [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]]);
+    push(tu + d, tv + d, w, h, [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]]);
+    push(tu + 2.0 * d + w, tv + d, w, h, [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]);
+    push(tu + d + w, tv + d, d, h, [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]);
+    push(tu, tv + d, d, h, [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]]);
+}
+
+/// Texture-mapped cuboid quads in pixel space (1/16 block units), with arbitrary texture sheet
+/// dimensions (u normalized by tex_w, v by tex_h).
+#[allow(clippy::too_many_arguments)]
+fn push_tex_cube_quads_wh(
+    out: &mut Vec<BakedQuad>,
+    assets: &Assets,
+    layer: u32,
+    mn: [f32; 3],
+    mx: [f32; 3],
+    tu: f32,
+    tv: f32,
+    tex_w: f32,
+    tex_h: f32,
+) {
+    let (x0, y0, z0) = (mn[0], mn[1], mn[2]);
+    let (x1, y1, z1) = (mx[0], mx[1], mx[2]);
+    let (w, h, d) = (x1 - x0, y1 - y0, z1 - z0);
+    let s = 1.0 / 16.0;
+    let mut push = |ru: f32, rv: f32, rw: f32, rh: f32, verts: [[f32; 3]; 4]| {
+        let (u0, u1) = (ru / tex_w, (ru + rw) / tex_w);
+        let (v0, v1) = (rv / tex_h, (rv + rh) / tex_h);
+        let corners = [(u0, v1), (u1, v1), (u1, v0), (u0, v0)];
+        let mut pos = [[0.0f32; 3]; 4];
+        let mut uv = [[0.0f32; 2]; 4];
+        for i in 0..4 {
+            pos[i] = [verts[i][0] * s, verts[i][1] * s, verts[i][2] * s];
+            uv[i] = assets.atlas_uv(layer, corners[i].0.clamp(0.0, 1.0), corners[i].1.clamp(0.0, 1.0));
+        }
+        out.push(BakedQuad { pos, uv, layer, cull: None, tint: TintKind::None });
+    };
+    // Ordering matches face_vertices: down, up, north (-Z), south (+Z), west (-X), east (+X).
     push(tu + d + w, tv, w, d, [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]);
     push(tu + d, tv, w, d, [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]]);
     push(tu + d, tv + d, w, h, [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]]);

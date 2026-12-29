@@ -5,7 +5,7 @@ use crate::math::{aabb_in_frustum, camera_basis, frustum_planes, v3, Mat4, Vec3}
 use crate::mc::client::{ConnectOptions, JoinInfo, NetCommand, NetEvent, NetHandle};
 use crate::mc::ids::*;
 use crate::mc::proto::{f32_from_angle, read_uuid_string, Reader, Writer};
-use crate::nbt::{component_text, parse_network_nbt, skip_network_nbt};
+use crate::nbt::{component_text_lang, parse_network_nbt, skip_network_nbt};
 use crate::perf::{PerfTracker, Settings};
 use crate::render::{sky_env, FrameData, GpuMeshOp, PlayerRender, RenderBridge};
 use crate::world::assets::Assets;
@@ -459,6 +459,66 @@ pub struct BreakState {
     pub repeat_wait: f32,
 }
 
+/// Synthetic container type used for 'open_horse_screen' (the menu registry only has ids 0..24).
+pub const CONTAINER_HORSE: i32 = 100;
+
+#[derive(Debug, Clone, Default)]
+pub struct TradeItem {
+    pub item_id: i32,
+    pub count: i32,
+}
+
+/// One villager trade offer ('TradeOffer' wire layout, 1.21.1).
+#[derive(Debug, Clone, Default)]
+pub struct TradeOffer {
+    pub first: TradeItem,
+    pub second: Option<TradeItem>,
+    pub result: crate::mc::slot::SlotData,
+    pub disabled: bool,
+    pub uses: i32,
+    pub max_uses: i32,
+    pub merchant_xp: i32,
+    pub special_price: i32,
+    pub price_multiplier: f32,
+    pub demand_bonus: i32,
+}
+
+impl TradeOffer {
+    pub fn sold_out(&self) -> bool {
+        self.disabled || self.uses >= self.max_uses
+    }
+    /// Display price of the first ingredient (vanilla 'getAdjustedCostA').
+    pub fn adjusted_first(&self) -> i32 {
+        if self.special_price > 0 {
+            self.special_price.clamp(1, 64)
+        } else {
+            let raw = self.first.count + (self.demand_bonus as f32 * self.price_multiplier).floor() as i32;
+            raw.clamp(1, 64)
+        }
+    }
+    /// Display price of the second ingredient (vanilla 'getAdjustedCostB').
+    pub fn adjusted_second(&self) -> Option<i32> {
+        let s = self.second.as_ref()?;
+        let raw = s.count + (self.demand_bonus as f32 * self.price_multiplier).floor() as i32;
+        Some(raw.clamp(1, 64))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MerchantData {
+    pub offers: Vec<TradeOffer>,
+    pub level_progress: i32,
+    pub experience: i32,
+    pub leveled: bool,
+    pub refreshable: bool,
+}
+
+/// Decoded block entities kept on the client (currently signs / hanging signs).
+#[derive(Debug, Clone)]
+pub enum BlockEntity {
+    Sign(crate::world::signs::SignEntity),
+}
+
 /// Synchronized inventory / open-container state.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
@@ -474,6 +534,13 @@ pub struct Inventory {
     pub player_state_id: i32,
     /// True while a server-opened container screen should be shown.
     pub server_opened: bool,
+    /// Container property values from `container_set_data` (progress bars, enchant powers, ...).
+    pub props: Vec<i16>,
+    /// Villager trade data from `merchant_offers`.
+    pub merchant: Option<MerchantData>,
+    /// Horse/llama/chest-boat inventory width from `horse_screen_open`.
+    pub horse_columns: i32,
+    pub horse_entity: i32,
 }
 
 impl Inventory {
@@ -511,6 +578,104 @@ impl Inventory {
     pub fn slot(&self, i: usize) -> Option<&crate::mc::slot::SlotData> {
         self.slots.get(i)
     }
+    pub fn prop(&self, i: usize) -> i16 {
+        self.props.get(i).copied().unwrap_or(0)
+    }
+}
+
+fn read_traded_item(r: &mut Reader) -> anyhow::Result<TradeItem> {
+    let item_id = r.varint()?;
+    let count = r.varint()?;
+    let components = r.varint()?;
+    if !(0..=256).contains(&components) {
+        anyhow::bail!("bad traded-item component count {components}");
+    }
+    for _ in 0..components {
+        crate::mc::slot::skip_component_payload(r, 0)?;
+    }
+    Ok(TradeItem { item_id, count })
+}
+
+fn read_trade_offers(r: &mut Reader) -> anyhow::Result<Vec<TradeOffer>> {
+    let n = r.varint()?;
+    if !(0..=2000).contains(&n) {
+        anyhow::bail!("bad trade offer count {n}");
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let first = read_traded_item(r)?;
+        let result = crate::mc::slot::read_slot_raw(r)?;
+        let second = if r.bool()? { Some(read_traded_item(r)?) } else { None };
+        let disabled = r.bool()?;
+        let uses = r.i32()?;
+        let max_uses = r.i32()?;
+        let merchant_xp = r.i32()?;
+        let special_price = r.i32()?;
+        let price_multiplier = r.f32()?;
+        let demand_bonus = r.i32()?;
+        out.push(TradeOffer { first, second, result, disabled, uses, max_uses, merchant_xp, special_price, price_multiplier, demand_bonus });
+    }
+    Ok(out)
+}
+
+/// Blocks that consume a right-click by opening a UI or toggling state (so item use is not
+/// attempted on them). Used for the client-side writable-book shortcut.
+pub fn is_interactive_block_name(name: &str) -> bool {
+    if name.ends_with("_sign")
+        || name.ends_with("_door")
+        || name.ends_with("_trapdoor")
+        || name.ends_with("_fence_gate")
+        || name.ends_with("_button")
+        || name.ends_with("_bed")
+        || name.ends_with("shulker_box")
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "chest"
+            | "trapped_chest"
+            | "ender_chest"
+            | "barrel"
+            | "crafting_table"
+            | "furnace"
+            | "blast_furnace"
+            | "smoker"
+            | "brewing_stand"
+            | "enchanting_table"
+            | "anvil"
+            | "chipped_anvil"
+            | "damaged_anvil"
+            | "beacon"
+            | "stonecutter"
+            | "loom"
+            | "cartography_table"
+            | "grindstone"
+            | "smithing_table"
+            | "crafter"
+            | "dispenser"
+            | "dropper"
+            | "hopper"
+            | "lectern"
+            | "jukebox"
+            | "note_block"
+            | "lever"
+            | "repeater"
+            | "comparator"
+            | "daylight_detector"
+            | "composter"
+            | "cauldron"
+            | "water_cauldron"
+            | "lava_cauldron"
+            | "powder_snow_cauldron"
+            | "bell"
+            | "campfire"
+            | "soul_campfire"
+            | "respawn_anchor"
+            | "decorated_pot"
+            | "chiseled_bookshelf"
+            | "flower_pot"
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -568,6 +733,16 @@ pub struct Game {
     pub selected_slot: usize,
     pub hotbar: [Option<ItemStack>; 9],
     pub inventory: Inventory,
+    /// 1.21.1 stonecutting recipes in server sync order (from `update_recipes`).
+    pub stonecutter_recipes: Vec<crate::recipes::StonecuttingRecipe>,
+    /// Sign / hanging-sign block entities, keyed by world position.
+    pub block_entities: HashMap<(i32, i32, i32), BlockEntity>,
+    /// Server sent `open_sign_editor(pos, is_front)`; UI consumes this and opens the editor.
+    pub pending_sign_edit: Option<((i32, i32, i32), bool)>,
+    /// Server sent `open_book(hand)`; UI consumes this and opens the book reader (0 main, 1 offhand).
+    pub pending_book_open: Option<u8>,
+    /// The player right-clicked a writable book; UI consumes this and opens the book editor.
+    pub pending_book_edit: Option<u8>,
     pub game_mode: u8,
     pub creative: bool,
     pub server_view_distance: i32,
@@ -718,6 +893,11 @@ impl Game {
             selected_slot: 0,
             hotbar: std::array::from_fn(|_| None),
             inventory: Inventory::default(),
+            stonecutter_recipes: Vec::new(),
+            block_entities: HashMap::new(),
+            pending_sign_edit: None,
+            pending_book_open: None,
+            pending_book_edit: None,
             game_mode: 0,
             creative: false,
             server_view_distance: 10,
@@ -1425,7 +1605,13 @@ impl Game {
                 play_s2c::CHUNK_DATA => {
                     let decoded = decode_chunk_packet(data, self.world_min_y, self.world_height)?;
                     self.chunks_received += 1;
+                    let (cx, cz) = (decoded.chunk.cx, decoded.chunk.cz);
+                    self.block_entities
+                        .retain(|p, _| !(p.0.div_euclid(16) == cx && p.2.div_euclid(16) == cz));
                     self.accept_chunk(decoded.chunk);
+                    for (pos, sign) in decoded.signs {
+                        self.block_entities.insert(pos, BlockEntity::Sign(sign));
+                    }
                 }
                 play_s2c::UNLOAD_CHUNK => {
                     let cz = r.i32()?;
@@ -1436,6 +1622,16 @@ impl Game {
                     let pos = r.position()?;
                     let state = r.varint()?.clamp(0, u16::MAX as i32) as u16;
                     self.set_world_block(pos.0, pos.1, pos.2, state);
+                }
+                play_s2c::BLOCK_ENTITY_DATA => {
+                    let pos = r.position()?;
+                    let type_id = r.varint()?;
+                    if type_id == 7 || type_id == 8 {
+                        if let Ok(nbt) = parse_network_nbt(&mut r) {
+                            let sign = crate::world::signs::parse_sign_nbt(&nbt, type_id == 8);
+                            self.block_entities.insert(pos, BlockEntity::Sign(sign));
+                        }
+                    }
                 }
                 play_s2c::SECTION_BLOCKS_UPDATE => {
                     if let Ok(changes) = decode_section_blocks_update(data) {
@@ -1571,7 +1767,7 @@ impl Game {
                 play_s2c::SYSTEM_CHAT => {
                     let nbt = parse_network_nbt(&mut r)?;
                     let overlay = r.bool().unwrap_or(false);
-                    let text = component_text(&nbt);
+                    let text = component_text_lang(&nbt, &self.assets.lang);
                     if overlay {
                         self.action_bar = crate::mc::status::strip_formatting(&text);
                         self.action_bar_age = 0.0;
@@ -1617,12 +1813,12 @@ impl Game {
                 }
                 play_s2c::ACTION_BAR => {
                     let nbt = parse_network_nbt(&mut r)?;
-                    self.action_bar = crate::mc::status::strip_formatting(&component_text(&nbt));
+                    self.action_bar = crate::mc::status::strip_formatting(&component_text_lang(&nbt, &self.assets.lang));
                     self.action_bar_age = 0.0;
                 }
                 play_s2c::TAB_LIST => {
-                    let header = parse_network_nbt(&mut r).map(|n| component_text(&n)).unwrap_or_default();
-                    let footer = parse_network_nbt(&mut r).map(|n| component_text(&n)).unwrap_or_default();
+                    let header = parse_network_nbt(&mut r).map(|n| component_text_lang(&n, &self.assets.lang)).unwrap_or_default();
+                    let footer = parse_network_nbt(&mut r).map(|n| component_text_lang(&n, &self.assets.lang)).unwrap_or_default();
                     self.tab_header = crate::mc::status::strip_formatting(&header);
                     self.tab_footer = crate::mc::status::strip_formatting(&footer);
                 }
@@ -1632,7 +1828,7 @@ impl Game {
                     match action {
                         0 => {
                             let title = parse_network_nbt(&mut r)
-                                .map(|n| crate::mc::status::strip_formatting(&component_text(&n)))
+                                .map(|n| crate::mc::status::strip_formatting(&component_text_lang(&n, &self.assets.lang)))
                                 .unwrap_or_default();
                             let health = r.f32()?;
                             let color = r.varint()?;
@@ -1654,7 +1850,7 @@ impl Game {
                         }
                         3 => {
                             let title = parse_network_nbt(&mut r)
-                                .map(|n| crate::mc::status::strip_formatting(&component_text(&n)))
+                                .map(|n| crate::mc::status::strip_formatting(&component_text_lang(&n, &self.assets.lang)))
                                 .unwrap_or_default();
                             if let Some((_, b)) = self.boss_bars.iter_mut().find(|(k, _)| *k == uuid) {
                                 b.title = title;
@@ -1689,7 +1885,7 @@ impl Game {
                     let action = r.i8()?;
                     if action == 0 || action == 2 {
                         let display_name = parse_network_nbt(&mut r)
-                            .map(|n| crate::mc::status::strip_formatting(&component_text(&n)))
+                            .map(|n| crate::mc::status::strip_formatting(&component_text_lang(&n, &self.assets.lang)))
                             .unwrap_or_default();
                         let _render_type = r.varint()?;
                         // Optional number format: bool + varint kind (+ chat style NBT for styled/fixed).
@@ -1744,17 +1940,17 @@ impl Game {
                     match mode {
                         0 | 2 => {
                             let display_name = parse_network_nbt(&mut r)
-                                .map(|n| crate::mc::status::strip_formatting(&component_text(&n)))
+                                .map(|n| crate::mc::status::strip_formatting(&component_text_lang(&n, &self.assets.lang)))
                                 .unwrap_or_default();
                             let _friendly = r.i8()?;
                             let _name_tag_visibility = r.string()?;
                             let _collision = r.string()?;
                             let color = r.varint()?;
                             let prefix = parse_network_nbt(&mut r)
-                                .map(|n| crate::mc::status::strip_formatting(&component_text(&n)))
+                                .map(|n| crate::mc::status::strip_formatting(&component_text_lang(&n, &self.assets.lang)))
                                 .unwrap_or_default();
                             let suffix = parse_network_nbt(&mut r)
-                                .map(|n| crate::mc::status::strip_formatting(&component_text(&n)))
+                                .map(|n| crate::mc::status::strip_formatting(&component_text_lang(&n, &self.assets.lang)))
                                 .unwrap_or_default();
                             let entry = self.teams.entry(team_name).or_default();
                             entry.display_name = display_name;
@@ -1791,12 +1987,12 @@ impl Game {
                     }
                 }
                 play_s2c::SET_TITLE_TEXT => {
-                    let text = parse_network_nbt(&mut r).map(|n| component_text(&n)).unwrap_or_default();
+                    let text = parse_network_nbt(&mut r).map(|n| component_text_lang(&n, &self.assets.lang)).unwrap_or_default();
                     self.title.text = crate::mc::status::strip_formatting(&text);
                     self.title.text_age = Some(self.time_seconds);
                 }
                 play_s2c::SET_TITLE_SUBTITLE => {
-                    let text = parse_network_nbt(&mut r).map(|n| component_text(&n)).unwrap_or_default();
+                    let text = parse_network_nbt(&mut r).map(|n| component_text_lang(&n, &self.assets.lang)).unwrap_or_default();
                     self.title.subtitle = crate::mc::status::strip_formatting(&text);
                     self.title.subtitle_age = Some(self.time_seconds);
                 }
@@ -1829,7 +2025,7 @@ impl Game {
                 }
                 play_s2c::DISCONNECT => {
                     let reason = parse_network_nbt(&mut r)
-                        .map(|n| component_text(&n))
+                        .map(|n| component_text_lang(&n, &self.assets.lang))
                         .unwrap_or_else(|_| "Disconnected by server".into());
                     self.disconnected_reason = Some(crate::mc::status::strip_formatting(&reason));
                     self.disconnect_silent();
@@ -2560,7 +2756,8 @@ impl Game {
                     self.on_container_content(window, state, slots, carried);
                 }
                 play_s2c::CONTAINER_SET_SLOT => {
-                    let window = r.u8()?;
+                    // sync id is a signed byte: -1 = cursor stack, -2 = direct player inventory slot.
+                    let window = r.u8()? as i8;
                     let state = r.varint()?;
                     let slot = r.i16()?;
                     let item = crate::mc::slot::read_slot_raw(&mut r)?;
@@ -2570,7 +2767,9 @@ impl Game {
                     let window = r.varint()?;
                     let container_type = r.varint()?;
                     let title_nbt = parse_network_nbt(&mut r).ok();
-                    let title = title_nbt.map(|n| crate::mc::status::strip_formatting(&component_text(&n))).unwrap_or_else(|| "Container".into());
+                    let title = title_nbt
+                        .map(|n| crate::mc::status::strip_formatting(&crate::nbt::component_text_lang(&n, &self.assets.lang)))
+                        .unwrap_or_else(|| "Container".into());
                     if window > 0 && window <= 255 {
                         self.close_inventory_local();
                         self.inventory.window_id = window as u8;
@@ -2588,7 +2787,59 @@ impl Game {
                         self.close_inventory_local();
                     }
                 }
-                play_s2c::CONTAINER_SET_DATA => {}
+                play_s2c::CONTAINER_SET_DATA => {
+                    let window = r.u8()?;
+                    let property = r.i16()?;
+                    let value = r.i16()?;
+                    if window == self.inventory.window_id && property >= 0 {
+                        let idx = property as usize;
+                        if self.inventory.props.len() <= idx {
+                            self.inventory.props.resize(idx + 1, 0);
+                        }
+                        self.inventory.props[idx] = value;
+                    }
+                }
+                play_s2c::HORSE_SCREEN_OPEN => {
+                    let window = r.u8()?;
+                    let columns = r.varint()?;
+                    let horse_id = r.i32()?;
+                    if window != 0 {
+                        self.close_inventory_local();
+                        self.inventory.window_id = window;
+                        self.inventory.container_type = CONTAINER_HORSE;
+                        self.inventory.title = self.horse_screen_title(horse_id);
+                        self.inventory.slots.clear();
+                        self.inventory.carried = crate::mc::slot::SlotData::empty();
+                        self.inventory.state_id = 0;
+                        self.inventory.horse_columns = columns.max(0);
+                        self.inventory.horse_entity = horse_id;
+                        self.inventory.server_opened = true;
+                    }
+                }
+                play_s2c::MERCHANT_OFFERS => {
+                    let window = r.varint()?;
+                    let offers = read_trade_offers(&mut r)?;
+                    let level_progress = r.varint()?;
+                    let experience = r.varint()?;
+                    let leveled = r.bool()?;
+                    let refreshable = r.bool()?;
+                    if window == self.inventory.window_id as i32 {
+                        self.inventory.merchant = Some(MerchantData { offers, level_progress, experience, leveled, refreshable });
+                    }
+                }
+                play_s2c::OPEN_BOOK => {
+                    let hand = r.varint()?.clamp(0, 1) as u8;
+                    self.pending_book_open = Some(hand);
+                }
+                play_s2c::OPEN_SIGN_EDITOR => {
+                    let pos = r.position()?;
+                    let front = r.bool()?;
+                    self.pending_sign_edit = Some((pos, front));
+                }
+                play_s2c::UPDATE_RECIPES => match crate::recipes::parse_update_recipes(data) {
+                    Ok(recs) => self.stonecutter_recipes = recs,
+                    Err(e) => log::debug!("failed to parse update_recipes: {e:#}"),
+                },
                 play_s2c::LIGHT_UPDATE => {
                     let cx = r.varint()?;
                     let cz = r.varint()?;
@@ -2703,6 +2954,8 @@ impl Game {
     }
 
     fn unload_chunk(&mut self, pos: ChunkPos) {
+        self.block_entities
+            .retain(|p, _| !(p.0.div_euclid(16) == pos.0 && p.2.div_euclid(16) == pos.1));
         self.chunks.remove(&pos);
         self.versions.remove(&pos);
         self.dirty.remove(&pos);
@@ -2776,6 +3029,9 @@ impl Game {
             let pos = (cx, cz);
             if let Some(chunk_arc) = self.chunks.get_mut(&pos) {
                 Arc::make_mut(chunk_arc).set_block_local(lx, y, lz, state);
+            }
+            if self.block_entities.contains_key(&(x, y, z)) && !self.registry.state_name(state as u32).ends_with("_sign") {
+                self.block_entities.remove(&(x, y, z));
             }
             self.chunks_meshed += 1; // edited chunks are re-meshed; counted as work
             dirty_chunks.insert(pos);
@@ -3883,17 +4139,24 @@ impl Game {
             }
         }
 
-        // -------- placing --------
+        // -------- placing / item use --------
         self.repeat_place_wait = (self.repeat_place_wait - dt).max(0.0);
         let want_place = self.input.secondary_pressed || (secondary && self.repeat_place_wait <= 0.0);
         if want_place && !self.dead {
             self.repeat_place_wait = 0.22;
+            let hand = self.use_hand_id();
+            let held_name = self
+                .use_held_slot(hand as u8)
+                .and_then(|s| s.item)
+                .map(|it| self.registry.item_name(it.item_id).to_string())
+                .unwrap_or_default();
+            let is_writable_book = held_name == "writable_book";
+            let is_written_book = held_name == "written_book";
             if let Some(eid) = entity_target {
-                // Right-click on an entity (interact: sit on striders/camels, shear sheep, trade...).
-                // An empty main hand falls back to the offhand like vanilla's hand loop.
-                let hand = self.use_hand_id();
+                // Right-click on an entity: interact packet = entity id, action (0 = INTERACT),
+                // hand (0 main / 1 offhand), then the sneaking flag.
                 let mut w = Writer::new();
-                w.varint(eid).varint(hand).bool(self.player.sneaking);
+                w.varint(eid).varint(0).varint(hand).bool(self.player.sneaking);
                 self.send_packet(play_c2s::INTERACT, w.into_inner());
                 let mut sw = Writer::new();
                 sw.varint(hand);
@@ -3904,9 +4167,8 @@ impl Game {
             } else if let Some(t) = self.target {
                 // Always send the interaction: with blocks this places, with empty hands or
                 // interactive blocks (chests, doors, buttons...) the server decides what happens.
-                let hand = self.use_hand_id();
                 let mut w = Writer::new();
-                w.varint(hand); // main hand, or offhand when the main hand is empty
+                w.varint(hand);
                 w.position(t.x, t.y, t.z);
                 w.varint(t.face as i32);
                 w.f32((t.hit.x - t.x as f32).clamp(0.0, 1.0));
@@ -3921,6 +4183,30 @@ impl Game {
                 self.send_packet(play_c2s::SWING, sw.into_inner());
                 if hand == 0 {
                     self.swing_anim = 0.35;
+                }
+                // Books fall through to Item.use when the targeted block does not consume the
+                // interaction (vanilla Block.use returns PASS for non-interactive blocks).
+                let state = self.get_world_block(t.x, t.y, t.z);
+                let block_name = self.registry.state_name(state as u32);
+                if !is_interactive_block_name(block_name) {
+                    if is_writable_book {
+                        self.pending_book_edit = Some(hand as u8);
+                        self.send_use_item(hand);
+                    } else if is_written_book {
+                        self.send_use_item(hand);
+                    }
+                }
+            } else {
+                // Right-click in the air: Item.use.
+                self.send_use_item(hand);
+                let mut sw = Writer::new();
+                sw.varint(hand);
+                self.send_packet(play_c2s::SWING, sw.into_inner());
+                if hand == 0 {
+                    self.swing_anim = 0.35;
+                }
+                if is_writable_book {
+                    self.pending_book_edit = Some(hand as u8);
                 }
             }
         }
@@ -3985,8 +4271,33 @@ impl Game {
         }
     }
 
-    fn on_container_slot(&mut self, window: u8, state: i32, slot: i16, item: crate::mc::slot::SlotData) {
-        if window == self.inventory.window_id {
+    fn on_container_slot(&mut self, window: i8, state: i32, slot: i16, item: crate::mc::slot::SlotData) {
+        if window == -1 {
+            // Cursor stack update; carries the latest server revision too.
+            self.inventory.carried = item;
+            if self.inventory.window_id != 0 {
+                self.inventory.state_id = state;
+            }
+            return;
+        }
+        if window == -2 {
+            // Direct player-inventory slot update (creative inventory action response).
+            if slot >= 0 {
+                let idx = slot as usize;
+                if idx < self.inventory.player_slots.len() {
+                    self.inventory.player_slots[idx] = item.clone();
+                }
+                if self.inventory.window_id == 0 && idx < self.inventory.slots.len() {
+                    self.inventory.slots[idx] = item;
+                }
+                if (36..45).contains(&idx) {
+                    self.sync_hotbar_from_player_slots();
+                }
+            }
+            return;
+        }
+        let win = window as u8;
+        if win == self.inventory.window_id {
             self.inventory.state_id = state;
             if slot == -1 {
                 self.inventory.carried = item.clone();
@@ -3997,7 +4308,7 @@ impl Game {
                 }
             }
         }
-        if window == 0 {
+        if win == 0 {
             self.inventory.player_state_id = state;
             if slot == -1 {
                 if self.inventory.window_id == 0 {
@@ -4030,9 +4341,170 @@ impl Game {
             .i16(slot)
             .i8(button)
             .varint(mode)
-            .varint(0) // predicted changed slots (none)
-            .varint(0); // predicted carried stack (empty)
+            .varint(0); // predicted changed slots (none)
+        // Predicted carried stack: our current carried stack (replayed from the exact server
+        // bytes). The server resyncs the cursor whenever the resulting stack differs from this,
+        // so no client-side slot prediction is needed.
+        if self.inventory.carried.raw.is_empty() {
+            w.varint(0);
+        } else {
+            w.bytes(&self.inventory.carried.raw);
+        }
         self.send_packet(play_c2s::CONTAINER_CLICK, w.into_inner());
+    }
+
+    /// Sends a vanilla ButtonClick (container_button_click) for the open container (enchant
+    /// option, stonecutter/loom recipe, lectern page button, ...).
+    pub fn click_button(&mut self, button: i32) {
+        if !self.is_in_game() {
+            return;
+        }
+        let mut w = Writer::new();
+        w.varint(self.inventory.window_id as i32).varint(button);
+        self.send_packet(play_c2s::CONTAINER_BUTTON_CLICK, w.into_inner());
+    }
+
+    /// Selects a villager trade offer (select_trade).
+    pub fn send_select_trade(&mut self, index: i32) {
+        if !self.is_in_game() {
+            return;
+        }
+        let mut w = Writer::new();
+        w.varint(index);
+        self.send_packet(play_c2s::SELECT_TRADE, w.into_inner());
+    }
+
+    /// Applies beacon effects (set_beacon). Ids are raw status-effect registry ids (0 = speed, ...).
+    pub fn send_set_beacon(&mut self, primary: Option<i32>, secondary: Option<i32>) {
+        if !self.is_in_game() {
+            return;
+        }
+        let mut w = Writer::new();
+        match primary {
+            Some(id) => {
+                w.bool(true).varint(id);
+            }
+            None => {
+                w.bool(false);
+            }
+        }
+        match secondary {
+            Some(id) => {
+                w.bool(true).varint(id);
+            }
+            None => {
+                w.bool(false);
+            }
+        }
+        self.send_packet(play_c2s::SET_BEACON, w.into_inner());
+    }
+
+    /// Sends the anvil rename text (rename_item).
+    pub fn send_rename_item(&mut self, name: &str) {
+        if !self.is_in_game() {
+            return;
+        }
+        let mut w = Writer::new();
+        w.string(name);
+        self.send_packet(play_c2s::RENAME_ITEM, w.into_inner());
+    }
+
+    /// Toggles a crafter slot's enabled state (container_slot_state_changed).
+    pub fn send_slot_state_changed(&mut self, slot: i32, enabled: bool) {
+        if !self.is_in_game() {
+            return;
+        }
+        let mut w = Writer::new();
+        w.varint(slot).varint(self.inventory.window_id as i32).bool(enabled);
+        self.send_packet(play_c2s::CONTAINER_SLOT_STATE_CHANGED, w.into_inner());
+    }
+
+    /// Saves/signs a writable book (edit_book). Slot is the hotbar index 0..8, or 40 for offhand.
+    pub fn send_book_update(&mut self, slot: i32, pages: &[String], title: Option<&str>) {
+        if !self.is_in_game() {
+            return;
+        }
+        let mut w = Writer::new();
+        w.varint(slot).varint(pages.len() as i32);
+        for p in pages {
+            w.string(p);
+        }
+        match title {
+            Some(t) => {
+                w.bool(true).string(t);
+            }
+            None => {
+                w.bool(false);
+            }
+        }
+        self.send_packet(play_c2s::EDIT_BOOK, w.into_inner());
+    }
+
+    /// Commits sign text (sign_update) for the front or back of a sign.
+    pub fn send_sign_update(&mut self, pos: (i32, i32, i32), front: bool, lines: &[String; 4]) {
+        if !self.is_in_game() {
+            return;
+        }
+        let mut w = Writer::new();
+        w.position(pos.0, pos.1, pos.2).bool(front);
+        for l in lines {
+            w.string(l);
+        }
+        self.send_packet(play_c2s::SIGN_UPDATE, w.into_inner());
+        // Optimistically update the local block entity so the sign shows the new text at once.
+        use crate::world::signs::SignEntity;
+        let entry = self.block_entities.entry(pos).or_insert_with(|| BlockEntity::Sign(SignEntity::default()));
+        if let BlockEntity::Sign(sign) = entry {
+            let mut t = if front { sign.front.clone() } else { sign.back.clone() };
+            t.messages = lines.clone();
+            if front {
+                sign.front = t;
+            } else {
+                sign.back = t;
+            }
+        }
+    }
+
+    /// Sends a vanilla UseItem (player_interact_item) packet for the given hand.
+    pub fn send_use_item(&mut self, hand: i32) {
+        if !self.is_in_game() {
+            return;
+        }
+        let seq = self.next_sequence();
+        let yaw = wrap_yaw(self.player.yaw + 180.0);
+        let mut w = Writer::new();
+        w.varint(hand).varint(seq).f32(yaw).f32(self.player.pitch);
+        self.send_packet(play_c2s::USE_ITEM, w.into_inner());
+    }
+
+    /// Slot data of the item in the given hand (0 = selected hotbar slot, 1 = offhand).
+    pub fn use_held_slot(&self, hand: u8) -> Option<crate::mc::slot::SlotData> {
+        let idx = if hand == 0 { 36 + self.selected_slot } else { 45 };
+        self.inventory.player_slots.get(idx).filter(|s| !s.is_empty()).cloned()
+    }
+
+    fn horse_screen_title(&self, horse_id: i32) -> String {
+        if let Some(e) = self.entities.get(&horse_id) {
+            if let Some(raw) = self.entity_types.get(e.type_id.max(0) as usize) {
+                let short = raw.rsplit(':').next().unwrap_or(raw);
+                let pretty = short
+                    .split('_')
+                    .filter(|w| !w.is_empty())
+                    .map(|w| {
+                        let mut c = w.chars();
+                        match c.next() {
+                            Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !pretty.is_empty() {
+                    return pretty;
+                }
+            }
+        }
+        "Horse".into()
     }
 
     /// Closes any server-opened container locally (restoring the player inventory view).
@@ -4045,6 +4517,10 @@ impl Game {
         inv.carried = crate::mc::slot::SlotData::empty();
         inv.state_id = inv.player_state_id;
         inv.server_opened = false;
+        inv.props.clear();
+        inv.merchant = None;
+        inv.horse_columns = 0;
+        inv.horse_entity = 0;
     }
 
     /// User-initiated close: tells the server when a container window is open.
@@ -4139,6 +4615,66 @@ impl Game {
     // ------------------------------------------------------------------
     // Render bridge update
     // ------------------------------------------------------------------
+    /// Collects sign block entities near the camera for the in-world text renderer.
+    fn collect_sign_render(&self, cam_pos: crate::math::Vec3, daylight: f32) -> Vec<crate::render::SignRenderData> {
+        let mut out = Vec::new();
+        for (pos, be) in &self.block_entities {
+            let BlockEntity::Sign(sign) = be;
+            if sign.front.is_blank() && sign.back.is_blank() {
+                continue;
+            }
+            let dx = pos.0 as f32 + 0.5 - cam_pos.x;
+            let dy = pos.1 as f32 + 0.5 - cam_pos.y;
+            let dz = pos.2 as f32 + 0.5 - cam_pos.z;
+            if dx * dx + dy * dy + dz * dz > 80.0 * 80.0 {
+                continue;
+            }
+            let state = self.get_world_block(pos.0, pos.1, pos.2);
+            let name = self.registry.state_name(state as u32);
+            if !name.ends_with("_sign") {
+                continue;
+            }
+            let props = self.registry.state_props_of(state as u32);
+            let hanging = name.contains("hanging");
+            let wall = name.contains("wall");
+            let rotation_deg = if wall {
+                match props.iter().find(|(k, _)| k == "facing").map(|(_, v)| v.as_str()) {
+                    Some("south") => 0.0,
+                    Some("west") => 90.0,
+                    Some("north") => 180.0,
+                    Some("east") => 270.0,
+                    _ => 0.0,
+                }
+            } else {
+                props.iter().find(|(k, _)| k == "rotation").and_then(|(_, v)| v.parse::<f32>().ok()).unwrap_or(0.0) * 22.5
+            };
+            let cx = pos.0.div_euclid(16);
+            let cz = pos.2.div_euclid(16);
+            let mut light = 1.0f32;
+            if let Some(ch) = self.chunks.get(&(cx, cz)) {
+                let lx = pos.0.rem_euclid(16);
+                let lz = pos.2.rem_euclid(16);
+                let sky = ch.sky_light_at(lx, pos.1, lz) as f32 / 15.0;
+                let blk = ch.block_light_at(lx, pos.1, lz) as f32 / 15.0;
+                light = (sky * (0.22 + 0.78 * daylight)).max(blk).clamp(0.22, 1.0);
+            }
+            out.push(crate::render::SignRenderData {
+                pos: [pos.0 as f32, pos.1 as f32, pos.2 as f32],
+                rotation_deg,
+                hanging,
+                wall,
+                front: sign.front.messages.clone(),
+                back: sign.back.messages.clone(),
+                front_color: sign.front.color,
+                back_color: sign.back.color,
+                front_glow: sign.front.glowing,
+                back_glow: sign.back.glowing,
+                light,
+            });
+        }
+        out
+    }
+
     fn update_bridge(&mut self) {
         let (w, h) = {
             let b = self.bridge.lock().unwrap();
@@ -4626,7 +5162,9 @@ impl Game {
             }
         }
 
+        let signs = self.collect_sign_render(cam_pos, env.daylight);
         let mut b = self.bridge.lock().unwrap();
+        b.signs = signs;
         b.frame = FrameData {
             view_proj: vp.to_cols_array(),
             cam_pos: cam_pos.to_array(),
@@ -4718,6 +5256,7 @@ impl Game {
         b.world_items = None;
         b.item_tile_uploads.clear();
         b.skin_uploads.clear();
+        b.signs.clear();
     }
 
     pub fn effective_render_distance(&self) -> i32 {

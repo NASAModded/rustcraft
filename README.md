@@ -53,6 +53,14 @@ rather than being bolted on after the fact.
 | --- | --- |
 | ![Survival inventory](docs/survival-inventory.png) | ![Chest](docs/chest.png) |
 
+| Villager trading (offers, auto-fill, XP) | Beacon powers & payment |
+| --- | --- |
+| ![Merchant](docs/merchant.png) | ![Beacon](docs/beacon.png) |
+
+| Sign editor | Written book reader |
+| --- | --- |
+| ![Sign editor](docs/sign-editor.png) | ![Book reader](docs/book-reader.png) |
+
 ---
 
 ## What works
@@ -93,7 +101,9 @@ rather than being bolted on after the fact.
 - Serverbound play: movement (position / rotation / both, with the vanilla south-zero yaw convention), keep-alive, signed-less
   chat and slash commands, arm swing, block breaking (start / abort / stop with sequences), block interaction
   (`use_item_on` for placing and for opening chests/doors/buttons), entity interaction (`interact`: attack and
-  right-click), held-slot changes, creative-slot updates, container clicks and closes, respawn (`client_command`).
+  right-click), held-slot changes, creative-slot updates, container clicks and closes, respawn (`client_command`),
+  item use (`use_item` for books/food/etc.) and the screen packets `container_button_click`,
+  `container_slot_state_changed`, `rename_item`, `select_trade`, `set_beacon`, `edit_book` and `sign_update`.
 
 ### Vanilla-faithful rendering
 - `wgpu` renderer running inside an egui paint callback: sky, terrain, cutout, player and water passes render to an
@@ -291,11 +301,37 @@ rather than being bolted on after the fact.
   action 0); block targeting is skipped while an entity is closer than the block.
 - **Inventory & containers:** a full survival inventory screen (armour, offhand, 2x2 crafting grid with output slot,
   9x3 main inventory, hotbar) and generic server-container screens (chest, barrel, shulker box, hopper, dispenser, etc.
-  sized from the server's slot count). Item icons, stack counts, hover names and the carried stack follow the cursor.
-  Left-click picks/places/swaps, right-click splits, Shift-click quick-moves, number keys swap with the hotbar,
-  `F` swaps the hovered slot with the offhand, `Q` / `Ctrl+Q` throw one / the whole stack from the hovered slot, and
-  the carried-stack button drops the cursor stack. Creative mode keeps its searchable item palette when no
-  container is open; creative hotbar slots and the offhand stay in sync through the server's window-0 slot updates.
+  sized from the server's slot count). Item icons, stack counts, hover names (including item custom names) and the
+  carried stack follow the cursor. Left-click picks/places/swaps, right-click splits, Shift-click quick-moves, number
+  keys swap with the hotbar, `F` swaps the hovered slot with the offhand, `Q` / `Ctrl+Q` throw one / the whole stack
+  from the hovered slot, and the carried-stack button drops the cursor stack. Creative mode keeps its searchable item
+  palette when no container is open; creative hotbar slots and the offhand stay in sync through the server's window-0
+  slot updates.
+- **Special container screens (1.21.1 menu registry):** dedicated, server-synchronised UIs for the **crafting table**
+  (3x3 grid), **anvil** (rename field with live `rename_item`, enchantment cost, XP level), **enchanting table**
+  (three offers from the server's enchantment powers/seed, lapis + level checks via `container_button_click`),
+  **brewing stand** (bottles, ingredient, blaze-powder fuel bar and live brew progress), **furnace / blast furnace /
+  smoker** (flame and cook progress), **grindstone**, **stonecutter** (paged recipe grid built from the server's
+  `update_recipes` stonecutting list, filtered and sorted like vanilla `RecipeManager.getAllMatches`, button ids match
+  the server's recipe indices), **loom** (banner patterns from the client jar's `banner_pattern` tags, paged grid),
+  **cartography table**, **smithing table** (template / base / addition / result), **crafter** (disabled-slot X
+  overlays from the properties; clicking an empty slot toggles it through `container_slot_state_changed`),
+  **villager trading** (offer list with live demand/special prices, uses, out-of-stock, paged list, trade selection via
+  `select_trade`, auto-fill, XP bar + villager level, optimistic uses/XP prediction when taking a result),
+  **beacon** (payment slot, pyramid level, tier-appropriate primary powers, level-II secondary toggle, `set_beacon`
+  with raw effect ids, Reset/Done) and **mount inventories** (`horse_screen_open`: saddle, horse armor/carpet, and
+  saddlebag columns for donkeys/mules/llamas). Screen titles and chat components resolve translatable keys against
+  the client jar's `en_us.json` language table.
+- **Signs & books:** the in-game **sign editor** opens from `open_sign_editor` for front/back faces with the sign's
+  existing text loaded from chunk block-entity NBT or `block_entity_data`, four line fields (Enter advances, Done/Esc
+  saves via `sign_update`) and hanging-sign hint; edited signs update optimistically and the server's
+  `block_entity_data` refreshes them. **Signs render in-world** with their full wood/hanging models (built from the
+  vanilla sign texture sheets) and their text on front and back faces through a dedicated font pipeline that samples
+  the vanilla `ascii.png` glyph sheet, using vanilla's sign-text transforms, dye colours and glowing-ink scaling.
+  **Written books** open in a reader (`open_book`) with title, author, copied-generation note and page navigation;
+  **writable books** open the book editor locally (right-click a book or in the air) with up to 100 pages / 1024
+  characters per page, page add/delete/navigation, unsigned save on Esc/Done (`edit_book` without title) and a signing
+  step that sends the title so the server converts the writable book into a signed written book.
 - Death screen with working Respawn / Disconnect, freeing the cursor while dead and re-capturing it on respawn.
 - Chat and commands (`T` or `/`), chat history overlay, full chat screen, autocomplete-free but functional command entry.
 - Hotbar, health/food/XP HUD, item name toast, target name, break progress, player list (`Tab`), F1 key help.
@@ -445,7 +481,10 @@ src/
   app.rs               winit ApplicationHandler, pointer capture, input, egui/wgpu frame loop
   audio.rs             sound event table, asset-index/CDN download, Vorbis decode, mixer, synth fallback
   ui.rs                server list, Microsoft sign-in modal, HUD, boss bars, scoreboard, titles, chat,
-                       survival/creative inventory, containers, pause/options, About & updates tab
+                       survival/creative inventory, sign editor, book editor/viewer, pause/options, About & updates tab
+  ui/screens.rs        special 1.21.1 container screens (anvil, beacon, brewing, furnace family, crafter, enchanting,
+                       grindstone, cartography, smithing, stonecutter, loom, merchant, lectern, horse, crafting table)
+  recipes.rs           update_recipes parser (skips all 1.21.1 recipe serializers), stonecutting list + vanilla sort order
   update.rs            GitHub Releases update checker, installer download with progress, silent-install launcher, --check-update
   game.rs              protocol play-state handling, world/GPU queue, physics, entities/equipment/particles,
                        resource-pack pipeline, remote players, skins, scoreboard/titles/boss bars, sounds, raycast,
@@ -464,8 +503,9 @@ src/
     slot.rs            1.21.1 ItemStack + data-component patch parser (inventory sync)
   world/
     registry.rs        embedded official block-state/item registry (26,684 states, 1,333 items, 1,060 blocks)
-    assets.rs          client-jar resource loader, texture atlas, blockstate/model baker, chest geometry, iso icons
-    chunk.rs           chunk storage + paletted-container decoder + light + section block updates
+    assets.rs          client-jar resource loader, texture atlas, blockstate/model baker, chest + sign geometry, iso icons
+    chunk.rs           chunk storage + paletted-container decoder + light + section block updates + sign block entities
+    signs.rs           sign block-entity NBT (front/back messages, dye colour, glowing, waxed) + dye colour tables
     mesh.rs            hidden-face culling, AO, smooth light, quad emission, 28-byte vertex format
     mesher.rs          background mesh worker pool
   render/
@@ -479,6 +519,7 @@ src/
     particles.rs       procedural particle sprites + block-fragment billboards
     shader.wgsl        sky (fast Perlin clouds + optional Perlin-Worley volumetric ray-march), HDR sun/moon, PCF sun-shadow lookup, block shading (default + advanced HDR path), cutout/item atlas, water (waves/Fresnel/shadows), player shader
     shadow.wgsl        sun shadow map depth-only pass (opaque + alpha-tested cutout chunks)
+    text.wgsl          in-world sign text glyph quads sampled from the vanilla ascii.png font sheet
     blit.wgsl          fullscreen sharpen/upscale blit, bloom composite, filmic shoulder tonemap + grade
     post.wgsl          quarter-resolution bloom bright-pass extract + separable Gaussian blur passes
 resources/
@@ -532,14 +573,16 @@ the imported vanilla keyframe animations, the ender-dragon segment-chain rendere
 poses and the sheep/horse/panda/parrot/ravager/golem/axolotl/boat animation work, off-hand items,
 minecarts/boats/falling blocks/TNT, particles, live server resource-pack download + application
 (hot-swapped textures/models/lang), chest models, live light/section updates, Microsoft device-code sign-in with
-refresh tokens, sound effects, boss bars, scoreboards and titles, and slot parsing for trims/banner patterns/
-instruments/jukebox data.
+refresh tokens, sound effects, boss bars, scoreboards and titles, slot parsing for trims/banner patterns/
+instruments/jukebox data, **special container UIs** (crafter, anvil, enchanting, brewing, furnace family, grindstone,
+cartography, smithing, stonecutter, loom, villager trading, beacon, lectern, horse inventory, crafting table),
+**sign editing and in-world sign text rendering**, and **book reading/editing/signing** (including lecterns).
 
 1. **Vanilla parity (1.21.1):** item frames/paintings/display entities and special projectiles (fangs, shulker
-   bullets, llama spit); anvil/enchanting/brewing/trading/sign UIs, more block-entity models (signs, banners, bells,
-   heads), block-placement prediction, chat signing / profile keys for strict online servers, more movement details
-   (slabs/stairs collisions, cobwebs, elytra, vehicle steering), item component rendering (enchantment glint, trims,
-   dyed leather), block-predicate/tool components, music.
+   bullets, llama spit); more block-entity models (banners, bells, heads, placed shulker boxes), block-placement
+   prediction, chat signing / profile keys for strict online servers, more movement details (slabs/stairs collisions,
+   cobwebs, elytra, vehicle steering), item component rendering (enchantment glint, trims, dyed leather),
+   block-predicate/tool components, music.
 2. **Version layer:** runtime version profiles generated from each version's data-generator reports, with 1.21.x
    first (1.21 → 1.21.1 is mostly identical) and older/newer releases after. Singleplayer would download the matching
    server jar per version from the same profile.
@@ -577,12 +620,11 @@ instruments/jukebox data.
 - **Chat signing:** messages and commands are sent without Mojang profile signatures. Offline servers and command usage
   work; servers that strictly enforce signed chat for public messages may reject them. Messages from other players are parsed
   for the preview text only.
-- **Inventory items:** item components are decoded for inventory sync — including armor trims, banner patterns, goat-horn
-  instruments, jukebox playables, dyed colour, enchanted books, potions, written books, containers and more. The 1.21.1
-  data-component patch layout was also corrected (added count, then removed count, then entries). Still unsupported: the
-  `can_place_on` / `can_break` block-predicate components (adventure-mode tools) and custom `tool` components — an item
-  carrying one of those causes only that slot update to be skipped; item *rendering* does not yet show trims, glint or
-  leather dye colours.
+- **Inventory items:** every 1.21.1 data-component patch payload is now skipped/decoded for inventory sync — including
+  armor trims, banner patterns, goat-horn instruments, jukebox playables, dyed colour, enchanted books, potions
+  (`potion_contents`), written/writable books, shulker/bundle contents, custom `tool` rules, `can_place_on`/`can_break`
+  block predicates and more; the custom-name, book and banner-layer components are decoded for the UI. Item *rendering*
+  does not yet show trims, glint, dyed leather or potion colours.
 - **Audio:** sound effects rely on Mojang's asset CDN serving the 1.21.1 sound objects (in the development sandbox that host
   returned 404, so the procedural fallback was exercised instead). Music tracks are not played.
 - **Microsoft sign-in:** device-code issuance and the UI were verified against Microsoft's live endpoint; the final token
@@ -593,9 +635,12 @@ instruments/jukebox data.
   blocks). Sprinting replicates the vanilla client state machine, speed, FOV boost, dust particles and server sync;
   non-full shapes (slabs, stairs, fences) are visual-only for collision; cobwebs, elytra and vehicle steering are not
   reproduced.
-- **Block entities:** chests (single/trapped/ender) have proper models; other block entities that are drawn by entity
-  renderers in vanilla (for example standing signs, banners, bells, heads, shulker boxes placed as blocks) may render as
-  cubes or their base block.
+- **Block entities:** chests (single/trapped/ender), lecterns and signs (standing, wall, ceiling-hanging and wall
+  hanging, with in-world text) have proper models; other block entities that are drawn by entity renderers in vanilla
+  (for example banners, bells, heads, shulker boxes placed as blocks, decorated pots) may render as cubes or their
+  base block. Sign text renders the vanilla `ascii.png` font (no unicode/HD font glyphs); lines wider than the sign's
+  90 px text area are condensed horizontally instead of wrapping like vanilla, and the editor does not expose the
+  dye/glow-ink changes (those are applied by the server when you use dye/glow ink on a sign).
 - **Rendering options & approximations:** Fast clouds are a 2D plane of rotated gradient noise; Realistic Clouds
   (off by default) ray-march a 96-block cumulus slab in 34 steps against a 64³ Perlin-Worley noise volume (generated
   on first use) with two density probes toward the sun for self-shadowing, a multiple-scattering approximation and

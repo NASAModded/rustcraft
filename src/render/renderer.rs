@@ -67,6 +67,135 @@ struct PostParams {
     params: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TextVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+fn sign_text_color(color: [u8; 3], glowing: bool, light: f32) -> [f32; 4] {
+    let mut r = color[0] as f32 / 255.0;
+    let mut g = color[1] as f32 / 255.0;
+    let mut b = color[2] as f32 / 255.0;
+    if glowing {
+        if color == [0, 0, 0] {
+            // Vanilla replaces glowing black with a warm pale outline colour.
+            r = 0.94;
+            g = 0.91;
+            b = 0.78;
+        }
+        [r.powf(2.2) * 1.75, g.powf(2.2) * 1.75, b.powf(2.2) * 1.75, 1.0]
+    } else {
+        let k = light.clamp(0.18, 1.0);
+        let s = 0.42;
+        [((r * s).max(0.02)).powf(2.2) * k, ((g * s).max(0.02)).powf(2.2) * k, ((b * s).max(0.02)).powf(2.2) * k, 1.0]
+    }
+}
+
+/// Builds world-space glyph quads for one face (front or back) of a sign, matching vanilla's
+/// SignBlockEntityRenderer.setTextAngles / renderText transforms.
+fn build_sign_side(out: &mut Vec<TextVertex>, sign: &crate::render::SignRenderData, front: bool, adv: &[u8; 128]) {
+    let (lines, color, glowing) = if front {
+        (&sign.front, sign.front_color, sign.front_glow)
+    } else {
+        (&sign.back, sign.back_color, sign.back_glow)
+    };
+    if lines.iter().all(|l| l.is_empty()) {
+        return;
+    }
+    let (text_scale, y0, text_off, extra_off) = if sign.hanging {
+        (0.9f32, 0.9375f32, [0.0f32, -0.32, 0.073], [0.0f32, -0.3125, 0.0])
+    } else if sign.wall {
+        (2.0 / 3.0, 0.5f32, [0.0f32, 0.33333334, 0.046666667], [0.0f32, -0.3125, -0.4375])
+    } else {
+        (2.0 / 3.0, 0.5f32, [0.0f32, 0.33333334, 0.046666667], [0.0f32, 0.0, 0.0])
+    };
+    let s = 0.015625 * text_scale;
+    let a = -sign.rotation_deg.to_radians();
+    let (sa, ca) = a.sin_cos();
+    let rot = |x: f32, z: f32| (x * ca + z * sa, -x * sa + z * ca);
+    let c4 = sign_text_color(color, glowing, sign.light);
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut glyphs: Vec<(usize, f32)> = Vec::new();
+        let mut total = 0.0f32;
+        let mut skip_next = false;
+        for ch in line.chars() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if ch == '\u{00a7}' {
+                skip_next = true;
+                continue;
+            }
+            if ch == ' ' {
+                glyphs.push((32, 4.0));
+                total += 4.0;
+            } else {
+                let code = ch as u32;
+                let (cell, width) = if (0x21..=0x7E).contains(&code) {
+                    (code as usize, adv[(code as usize).min(127)] as f32)
+                } else {
+                    (b'?' as usize, adv[b'?' as usize] as f32)
+                };
+                glyphs.push((cell, width));
+                total += width;
+            }
+        }
+        if glyphs.is_empty() {
+            continue;
+        }
+        // Vanilla wraps long sign lines to the sign's 90 px text width and renders only the
+        // first wrapped line; scale horizontally instead so no characters are lost.
+        let xscale = if total > 90.0 { 90.0 / total } else { 1.0 };
+        let mut cursor = -total * xscale * 0.5;
+        let line_y = line_idx as f32 * 10.0 - 20.0;
+        for (cell, adv) in glyphs {
+            let u0 = (cell % 16) as f32 / 16.0;
+            let v0 = (cell / 16) as f32 / 16.0;
+            let u1 = u0 + 1.0 / 16.0;
+            let v1 = v0 + 1.0 / 16.0;
+            let gx0 = cursor;
+            let gx1 = cursor + 8.0 * xscale;
+            let gy0 = line_y;
+            let gy1 = line_y + 8.0;
+            let quad = [(gx0, gy0, u0, v0), (gx1, gy0, u1, v0), (gx1, gy1, u1, v1), (gx0, gy1, u0, v1)];
+            let mut corners = [([0.0f32; 3], [0.0f32; 2]); 4];
+            for (k, (qx, qy, u, v)) in quad.iter().enumerate() {
+                let tx = text_off[0] + s * qx;
+                let ty = text_off[1] + s * (-qy);
+                let tz = text_off[2];
+                let (lx, lz) = if front { (tx, tz) } else { (-tx, -tz) };
+                let lx = extra_off[0] + lx;
+                let lz = extra_off[2] + lz;
+                let (rx, rz) = rot(lx, lz);
+                corners[k] = (
+                    [sign.pos[0] + 0.5 + rx, sign.pos[1] + y0 + extra_off[1] + ty, sign.pos[2] + 0.5 + rz],
+                    [*u, *v],
+                );
+            }
+            for idx in [0usize, 1, 2, 0, 2, 3] {
+                let (p, uv) = corners[idx];
+                out.push(TextVertex { pos: p, uv, color: c4 });
+            }
+            cursor += adv * xscale;
+        }
+    }
+}
+
+fn build_sign_text_vertices(signs: &[crate::render::SignRenderData], adv: &[u8; 128], out: &mut Vec<TextVertex>) {
+    out.clear();
+    for sign in signs {
+        build_sign_side(out, sign, true, adv);
+        build_sign_side(out, sign, false, adv);
+    }
+}
+
 struct GpuSubMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -193,6 +322,14 @@ pub struct SceneRenderer {
     shadow_uniform_buf: wgpu::Buffer,
     shadow_bind_group: wgpu::BindGroup,
     shadow_pipeline: wgpu::RenderPipeline,
+    text_layout: wgpu::BindGroupLayout,
+    text_pipeline: wgpu::RenderPipeline,
+    text_bind_group: wgpu::BindGroup,
+    _text_font_tex: wgpu::Texture,
+    font_adv: [u8; 128],
+    text_vbuf: Option<wgpu::Buffer>,
+    text_vcap: usize,
+    text_vcount: u32,
     chunks: HashMap<ChunkPos, GpuChunk>,
     target: Option<SceneTarget>,
     gpu_mesh_bytes: usize,
@@ -1148,6 +1285,161 @@ impl SceneRenderer {
             multiview_mask: None,
             cache: None,
         });
+        // ----- In-world sign text (vanilla ascii font sheet) -----
+        let (fw, fh, font_rgba) = assets
+            .jar_png("textures/font/ascii.png")
+            .unwrap_or_else(|| (128, 128, vec![0u8; 128 * 128 * 4]));
+        if font_rgba.len() != (fw * fh * 4) as usize {
+            log::warn!("ascii font texture has unexpected size {fw}x{fh}");
+        }
+        let text_font_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rustcraft_font_ascii"),
+            size: wgpu::Extent3d { width: fw.max(1), height: fh.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        if font_rgba.len() == (fw * fh * 4) as usize && fw > 0 && fh > 0 {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &text_font_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &font_rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(fw * 4), rows_per_image: Some(fh) },
+                wgpu::Extent3d { width: fw, height: fh, depth_or_array_layers: 1 },
+            );
+        }
+        let text_font_view = text_font_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let text_font_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rustcraft_font_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let mut font_adv = [4u8; 128];
+        {
+            let cw = (fw / 16) as usize;
+            let ch = (fh / 16) as usize;
+            if cw > 0 && ch > 0 && font_rgba.len() >= fw as usize * fh as usize * 4 {
+                for code in 0x21..=0x7Eu32 {
+                    let col = (code % 16) as usize;
+                    let row = (code / 16) as usize;
+                    let mut rightmost = 0usize;
+                    for px in 0..cw.min(8) {
+                        for py in 0..ch.min(8) {
+                            let x = col * cw + px;
+                            let y = row * ch + py;
+                            let alpha = font_rgba[(y * fw as usize + x) * 4 + 3];
+                            if alpha > 16 {
+                                rightmost = px + 1;
+                            }
+                        }
+                    }
+                    font_adv[code as usize] = if rightmost == 0 { 4 } else { (rightmost + 1).min(9) as u8 };
+                }
+                font_adv[32] = 4;
+            }
+        }
+        let text_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("text_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let text_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("text_bg"),
+            layout: &text_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&text_font_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&text_font_sampler) },
+            ],
+        });
+        let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rustcraft_text_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("text.wgsl").into()),
+        });
+        let text_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("text_pl"),
+            bind_group_layouts: &[Some(&text_layout)],
+            immediate_size: 0,
+        });
+        let tattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
+        let text_vlayout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<TextVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &tattrs,
+        };
+        let text_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rustcraft_text_pipeline"),
+            layout: Some(&text_pl),
+            vertex: wgpu::VertexState {
+                module: &text_shader,
+                entry_point: Some("vs_text"),
+                compilation_options: Default::default(),
+                buffers: &[Some(text_vlayout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: -2, slope_scale: -1.0, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &text_shader,
+                entry_point: Some("fs_text"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         Self {
             target_format,
             globals_buf,
@@ -1198,6 +1490,14 @@ impl SceneRenderer {
             shadow_uniform_buf,
             shadow_bind_group,
             shadow_pipeline,
+            text_layout,
+            text_pipeline,
+            text_bind_group,
+            _text_font_tex: text_font_tex,
+            font_adv,
+            text_vbuf: None,
+            text_vcap: 0,
+            text_vcount: 0,
             chunks: HashMap::new(),
             target: None,
             gpu_mesh_bytes: 0,
@@ -1369,7 +1669,7 @@ impl SceneRenderer {
 
     pub fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, bridge: &Arc<Mutex<RenderBridge>>, sd: &ScreenDescriptor) {
         let start = Instant::now();
-        let (frame, settings, scale, ops, players, mobs, uploads, hand, hand_block, world_items, item_tiles, atlas_reload, bridge_w, bridge_h) = {
+        let (frame, settings, scale, ops, players, mobs, uploads, hand, hand_block, world_items, item_tiles, atlas_reload, bridge_w, bridge_h, signs) = {
             let mut b = bridge.lock().unwrap();
             let frame = b.frame;
             let settings = b.settings;
@@ -1385,7 +1685,8 @@ impl SceneRenderer {
             let atlas_reload = b.atlas_reload.take();
             let bw = b.screen_dimensions[0];
             let bh = b.screen_dimensions[1];
-            (frame, settings, scale, ops, players, mobs, uploads, hand, hand_block, world_items, item_tiles, atlas_reload, bw, bh)
+            let signs = b.signs.clone();
+            (frame, settings, scale, ops, players, mobs, uploads, hand, hand_block, world_items, item_tiles, atlas_reload, bw, bh, signs)
         };
         let _ = (bridge_w, bridge_h);
         if settings.hd_clouds && !self.cloud_noise_ready {
@@ -1713,6 +2014,28 @@ impl SceneRenderer {
             }
         }
 
+        // In-world sign text vertex upload.
+        {
+            let mut tv: Vec<TextVertex> = Vec::new();
+            build_sign_text_vertices(&signs, &self.font_adv, &mut tv);
+            self.text_vcount = tv.len() as u32;
+            if !tv.is_empty() {
+                if self.text_vbuf.is_none() || self.text_vcap < tv.len() {
+                    let cap = tv.len().next_power_of_two().max(4096);
+                    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("rustcraft_text_vbuf"),
+                        size: (cap * std::mem::size_of::<TextVertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.text_vbuf = Some(buf);
+                    self.text_vcap = cap;
+                }
+                if let Some(vb) = &self.text_vbuf {
+                    queue.write_buffer(vb, 0, bytemuck::cast_slice(&tv));
+                }
+            }
+        }
         let target = self.target.as_ref().unwrap();
         let clear = if settings.show_sky && underwater < 0.5 {
             wgpu::Color { r: env.horizon[0] as f64, g: env.horizon[1] as f64, b: env.horizon[2] as f64, a: 1.0 }
@@ -1839,7 +2162,18 @@ impl SceneRenderer {
                     }
                 }
             }
+            // Sign text (depth-tested against the scene, drawn before translucent water).
+            if self.text_vcount > 0 {
+                if let Some(vb) = &self.text_vbuf {
+                    pass.set_pipeline(&self.text_pipeline);
+                    pass.set_bind_group(0, Some(&self.text_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.draw(0..self.text_vcount, 0..1);
+                    draw_calls += 1;
+                }
+            }
             // Water (back to front)
+            pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
             pass.set_pipeline(&self.water_pipeline);
             for (_, pos) in &water_order {
                 if let Some(c) = self.chunks.get(pos) {

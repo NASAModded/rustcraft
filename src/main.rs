@@ -7,6 +7,7 @@ mod math;
 mod mc;
 mod nbt;
 mod perf;
+mod recipes;
 mod render;
 mod ui;
 mod update;

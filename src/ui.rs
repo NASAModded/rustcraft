@@ -1,7 +1,7 @@
 //! egui interface: server list, connecting screen, in-game HUD, chat, creative
 //! inventory, pause menu and the live optimizer dashboard.
 
-use crate::game::{ChatKind, Game, SessionState};
+use crate::game::{BlockEntity, ChatKind, Game, SessionState, TradeOffer};
 use crate::mc::status::{ping_server_timeout, ServerStatus};
 use crate::perf::OptimizerMode;
 use crate::render::renderer::scene_paint_callback;
@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod screens;
 
 const COL_BG: Color32 = Color32::from_rgb(11, 13, 18);
 const COL_PANEL: Color32 = Color32::from_rgb(19, 22, 29);
@@ -135,6 +137,91 @@ pub enum MenuTab {
     Singleplayer,
 }
 
+/// Scratch state for the special container screens (reset whenever a new window opens).
+#[derive(Debug, Clone)]
+pub struct ContainerScratch {
+    pub window: u8,
+    pub container_type: i32,
+    pub anvil_init: bool,
+    pub anvil_focus: bool,
+    pub anvil_text: String,
+    pub anvil_last_sent: String,
+    pub merchant_selected: Option<usize>,
+    pub merchant_page: usize,
+    pub loom_page: usize,
+    pub stonecutter_page: usize,
+    pub stonecutter_input_item: i32,
+    pub beacon_init: bool,
+    pub beacon_primary: Option<i32>,
+    pub beacon_secondary: Option<i32>,
+    pub lectern_init: bool,
+    pub lectern_page: usize,
+    pub lectern_last_prop: i16,
+}
+
+impl Default for ContainerScratch {
+    fn default() -> Self {
+        Self::new(0, 0)
+    }
+}
+
+impl ContainerScratch {
+    fn new(window: u8, container_type: i32) -> Self {
+        Self {
+            window,
+            container_type,
+            anvil_init: false,
+            anvil_focus: false,
+            anvil_text: String::new(),
+            anvil_last_sent: String::new(),
+            merchant_selected: None,
+            merchant_page: 0,
+            loom_page: 0,
+            stonecutter_page: 0,
+            stonecutter_input_item: -1,
+            beacon_init: false,
+            beacon_primary: None,
+            beacon_secondary: None,
+            lectern_init: false,
+            lectern_page: 0,
+            lectern_last_prop: -1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SignEditState {
+    pub pos: (i32, i32, i32),
+    pub front: bool,
+    pub lines: [String; 4],
+    pub focus: usize,
+    pub focus_req: usize,
+    pub needs_focus: bool,
+    pub hanging: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BookEditState {
+    pub hand: u8,
+    /// Hotbar slot 0..8 for the main hand, or 40 for the offhand (vanilla BookEditScreen).
+    pub slot: i32,
+    pub pages: Vec<String>,
+    pub page: usize,
+    pub title: String,
+    pub signing: bool,
+    pub dirty: bool,
+    pub focus_req: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BookViewState {
+    pub pages: Vec<String>,
+    pub page: usize,
+    pub title: String,
+    pub author: String,
+    pub generation: i32,
+}
+
 pub struct UiState {
     pub screen: Screen,
     pub menu_tab: MenuTab,
@@ -189,6 +276,10 @@ pub struct UiState {
     pub auth_error: Option<String>,
     pub updater: Updater,
     pub update_banner_hidden: bool,
+    pub container_scratch: ContainerScratch,
+    pub sign_edit: Option<SignEditState>,
+    pub book_edit: Option<BookEditState>,
+    pub book_view: Option<BookViewState>,
 }
 
 impl UiState {
@@ -259,6 +350,10 @@ impl UiState {
             auth_error: None,
             updater: Updater::new(),
             update_banner_hidden: false,
+            container_scratch: ContainerScratch::new(0, 0),
+            sign_edit: None,
+            book_edit: None,
+            book_view: None,
         };
         // Silently renew an expired Microsoft session using its stored refresh token.
         if let Some(acc) = &st.account {
@@ -346,6 +441,112 @@ impl UiState {
                 }
             }
         }
+    }
+
+    /// Handles server requests that open a client screen (sign editor, book reader) and the
+    /// local writable-book shortcut. Called once per frame before overlays are drawn.
+    fn poll_screen_requests(&mut self, game: &mut Game) {
+        if let Some((pos, front)) = game.pending_sign_edit.take() {
+            let (text, hanging) = match game.block_entities.get(&pos) {
+                Some(BlockEntity::Sign(s)) => (if front { s.front.clone() } else { s.back.clone() }, s.hanging),
+                None => {
+                    let st = game.get_world_block(pos.0, pos.1, pos.2);
+                    (crate::world::signs::SignText::default(), game.registry.state_name(st as u32).contains("hanging"))
+                }
+            };
+            self.screen_overlay_opened();
+            self.sign_edit = Some(SignEditState {
+                pos,
+                front,
+                lines: text.messages,
+                focus: 0,
+                focus_req: 0,
+                needs_focus: true,
+                hanging,
+            });
+        }
+        if let Some(hand) = game.pending_book_open.take() {
+            if let Some(slot) = game.use_held_slot(hand) {
+                if let Some(crate::mc::slot::BookContent::Written(book)) = slot.book() {
+                    self.screen_overlay_opened();
+                    self.book_view = Some(BookViewState {
+                        pages: if book.pages.is_empty() { vec![String::new()] } else { book.pages.clone() },
+                        page: 0,
+                        title: book.title.clone(),
+                        author: book.author.clone(),
+                        generation: book.generation,
+                    });
+                }
+            }
+        }
+        if let Some(hand) = game.pending_book_edit.take() {
+            if let Some(slot) = game.use_held_slot(hand) {
+                let pages = match slot.book() {
+                    Some(crate::mc::slot::BookContent::Writable { pages }) if !pages.is_empty() => pages.clone(),
+                    _ => vec![String::new()],
+                };
+                let slot_idx = if hand == 0 { game.selected_slot as i32 } else { 40 };
+                self.screen_overlay_opened();
+                self.book_edit = Some(BookEditState {
+                    hand,
+                    slot: slot_idx,
+                    pages,
+                    page: 0,
+                    title: String::new(),
+                    signing: false,
+                    dirty: false,
+                    focus_req: 100,
+                });
+            }
+        }
+    }
+
+    fn screen_overlay_opened(&mut self) {
+        self.inventory_open = false;
+        self.chat_open = false;
+        self.pause_open = false;
+        self.wants_pointer_lock = Some(false);
+    }
+
+    /// Saves (if requested) and closes the sign editor.
+    pub fn close_sign_edit(&mut self, game: &mut Game, save: bool) {
+        if let Some(ed) = self.sign_edit.take() {
+            if save {
+                game.send_sign_update(ed.pos, ed.front, &ed.lines);
+            }
+            if game.is_in_game() {
+                self.wants_pointer_lock = Some(true);
+            }
+        }
+    }
+
+    /// Closes the book editor; unsigned closes save pages without a title, signing needs a title.
+    pub fn close_book_edit(&mut self, game: &mut Game, sign: bool) {
+        if let Some(ed) = self.book_edit.take() {
+            let title_ok = sign && !ed.title.trim().is_empty();
+            if ed.dirty || title_ok {
+                let mut pages = ed.pages.clone();
+                while pages.len() > 1 && pages.last().map(|p| p.is_empty()).unwrap_or(false) {
+                    pages.pop();
+                }
+                let title = if title_ok { Some(ed.title.trim().to_string()) } else { None };
+                game.send_book_update(ed.slot, &pages, title.as_deref());
+            }
+            if game.is_in_game() {
+                self.wants_pointer_lock = Some(true);
+            }
+        }
+    }
+
+    pub fn close_book_view(&mut self) {
+        if self.book_view.take().is_some() && self.screen == Screen::InGame {
+            self.wants_pointer_lock = Some(true);
+        }
+    }
+
+    /// True while a full-screen overlay (sign editor / book editor / book reader) owns input.
+    pub fn overlay_active(&self) -> bool {
+        self.sign_edit.is_some() || self.book_edit.is_some() || self.book_view.is_some()
     }
 
     /// True once the updater has launched the setup installer and the app should exit.
@@ -564,6 +765,7 @@ pub fn draw(
 
     // Poll the singleplayer local-server launcher (also stops the local server after leaving).
     ui_state.poll_local(game, data_dir);
+    ui_state.poll_screen_requests(game);
 
     // Server-opened container screens take over the cursor automatically.
     let server_inv = game.is_in_game() && game.inventory.server_opened;
@@ -577,7 +779,11 @@ pub fn draw(
             ui_state.wants_pointer_lock = Some(true);
         }
     }
-    let inventory_ui_open = ui_state.inventory_open || server_inv;
+    let overlay_open = ui_state.overlay_active();
+    let inventory_ui_open = (ui_state.inventory_open || server_inv) && !overlay_open;
+    if overlay_open {
+        ui_state.wants_pointer_lock = Some(false);
+    }
 
     // Scene backdrop (3D game / sky). Always drawn first in the background layer.
     let background = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("scene")));
@@ -601,7 +807,7 @@ pub fn draw(
     // ---------------- In-game ----------------
     if ui_state.pointer_locked && !ui_state.pause_open && !ui_state.chat_open && !inventory_ui_open && !game.dead {
         draw_hud(ctx, ui_state, game);
-    } else if !ui_state.chat_open && !inventory_ui_open && !ui_state.pause_open {
+    } else if !ui_state.chat_open && !inventory_ui_open && !ui_state.pause_open && !overlay_open {
         // Soft dim when cursor is free, plus "click to resume" hint.
         let p = background;
         p.rect_filled(screen_rect, CornerRadius::ZERO, Color32::from_black_alpha(70));
@@ -622,6 +828,15 @@ pub fn draw(
     }
     if game.dead && !ui_state.pause_open && ui_state.screen == Screen::InGame {
         draw_death(ctx, ui_state, game);
+    }
+    if ui_state.sign_edit.is_some() {
+        draw_sign_editor(ctx, ui_state, game);
+    }
+    if ui_state.book_edit.is_some() {
+        draw_book_editor(ctx, ui_state, game);
+    }
+    if ui_state.book_view.is_some() {
+        draw_book_viewer(ctx, ui_state, game);
     }
 }
 
@@ -2478,25 +2693,30 @@ fn pressed_hotbar_number_for_swap() -> Option<i8> {
 
 fn draw_tooltip_and_carried(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut UiState, game: &Game, hovered: &Option<(usize, Pos2)>) {
     if let Some((idx, pos)) = hovered {
-        if let Some(Some(it)) = game.inventory.slots.get(*idx).map(|s| s.item) {
-            let name = game.registry.item_name(it.item_id);
-            let mut text = game.assets.item_display_name(&game.registry, name);
-            if it.count > 1 {
-                text.push_str(&format!(" x{}", it.count));
+        if let Some(slot) = game.inventory.slots.get(*idx) {
+            if let Some(it) = slot.item {
+                let name = game.registry.item_name(it.item_id);
+                let mut text = match slot.custom_name() {
+                    Some(custom) if !custom.trim().is_empty() => custom.trim().to_string(),
+                    _ => game.assets.item_display_name(&game.registry, name),
+                };
+                if it.count > 1 {
+                    text.push_str(&format!(" x{}", it.count));
+                }
+                let galley = ui.painter().layout_no_wrap(text.clone(), FontId::new(13.0, egui::FontFamily::Proportional), Color32::WHITE);
+                let tip_rect = Rect::from_min_size(*pos + Vec2::new(16.0, 18.0), galley.size() + Vec2::new(14.0, 8.0));
+                let screen = ctx.content_rect();
+                let mut r = tip_rect;
+                if r.right() > screen.right() - 6.0 {
+                    r = r.translate(Vec2::new(-(r.width() + 22.0), 0.0));
+                }
+                if r.bottom() > screen.bottom() - 6.0 {
+                    r = r.translate(Vec2::new(0.0, -(r.height() + 24.0)));
+                }
+                ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_rgba_unmultiplied(10, 12, 18, 246));
+                ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgb(98, 82, 140)), StrokeKind::Inside);
+                ui.painter().galley(r.min + Vec2::new(7.0, 4.0), galley, Color32::WHITE);
             }
-            let galley = ui.painter().layout_no_wrap(text.clone(), FontId::new(13.0, egui::FontFamily::Proportional), Color32::WHITE);
-            let tip_rect = Rect::from_min_size(*pos + Vec2::new(16.0, 18.0), galley.size() + Vec2::new(14.0, 8.0));
-            let screen = ctx.content_rect();
-            let mut r = tip_rect;
-            if r.right() > screen.right() - 6.0 {
-                r = r.translate(Vec2::new(-(r.width() + 22.0), 0.0));
-            }
-            if r.bottom() > screen.bottom() - 6.0 {
-                r = r.translate(Vec2::new(0.0, -(r.height() + 24.0)));
-            }
-            ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_rgba_unmultiplied(10, 12, 18, 246));
-            ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgb(98, 82, 140)), StrokeKind::Inside);
-            ui.painter().galley(r.min + Vec2::new(7.0, 4.0), galley, Color32::WHITE);
         }
     }
     // Carried stack follows the cursor.
@@ -2656,115 +2876,8 @@ fn draw_player_preview(ui: &mut egui::Ui, rect: Rect, game: &Game, state: &mut U
 }
 
 fn draw_container_inventory(ctx: &egui::Context, state: &mut UiState, game: &mut Game) {
-    let screen = ctx.content_rect();
-    let slots_len = game.inventory.slots.len();
-    let container_count = slots_len.saturating_sub(36);
-    let cols = if container_count == 0 { 9 } else if container_count <= 9 { container_count } else { 9 };
-    let rows = if container_count == 0 { 0 } else { (container_count + cols - 1) / cols };
-    let grid_w = 9.0 * SLOT_STEP - 4.0;
-    let content_w = 430.0f32;
-    let top_h = if container_count == 0 { 54.0 } else { 20.0 + rows as f32 * SLOT_STEP + 14.0 };
-    let content_h = top_h + 18.0 + 3.0 * SLOT_STEP + 8.0 + SLOT_STEP + 6.0;
-    let mut clicks: Vec<(i16, i8, i32)> = Vec::new();
-    let mut hovered: Option<(usize, Pos2)> = None;
-    let mut close = false;
-    let mut drop_stack = false;
-    let (num_pressed, waited, drop_pressed, drop_all, swap_pressed) = ctx.input(|i| {
-        let map = [
-            (egui::Key::Num1, 0i8), (egui::Key::Num2, 1), (egui::Key::Num3, 2), (egui::Key::Num4, 3),
-            (egui::Key::Num5, 4), (egui::Key::Num6, 5), (egui::Key::Num7, 6), (egui::Key::Num8, 7), (egui::Key::Num9, 8),
-        ];
-        (
-            map.iter().find(|(k, _)| i.key_pressed(*k)).map(|(_, n)| *n),
-            false,
-            i.key_pressed(egui::Key::Q),
-            i.modifiers.ctrl || i.modifiers.command,
-            i.key_pressed(egui::Key::F),
-        )
-    });
-    let title = if game.inventory.title.is_empty() { "Container".to_string() } else { game.inventory.title.clone() };
-    egui::Area::new(egui::Id::new("container_inv"))
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
-                let base = ui.cursor().min;
-                ui.allocate_rect(Rect::from_min_size(base, Vec2::new(content_w, content_h)), Sense::hover());
-                ui.painter().text(base + Vec2::new(0.0, -2.0), Align2::LEFT_TOP, title.to_uppercase(), FontId::new(15.0, egui::FontFamily::Proportional), COL_ORANGE);
-                let close_rect = Rect::from_min_size(base + Vec2::new(content_w - 84.0, -4.0), Vec2::new(84.0, 24.0));
-                let close_resp = ui.interact(close_rect, ui.id().with("cont_close"), Sense::click());
-                ui.painter().rect_filled(close_rect, CornerRadius::same(6), if close_resp.hovered() { COL_PANEL_2 } else { Color32::TRANSPARENT });
-                ui.painter().text(close_rect.center(), Align2::CENTER_CENTER, "Close [Esc]", FontId::new(12.0, egui::FontFamily::Proportional), if close_resp.hovered() { COL_ORANGE } else { COL_MUTED });
-                if close_resp.clicked() { close = true; }
-                if container_count == 0 {
-                    ui.painter().text(base + Vec2::new(content_w * 0.5, 40.0), Align2::CENTER_CENTER, "Waiting for container contents...", FontId::new(13.0, egui::FontFamily::Proportional), COL_MUTED);
-                } else {
-                    let grid_x = (content_w - cols as f32 * SLOT_STEP + 4.0) * 0.5;
-                    for i in 0..container_count {
-                        let r = i / cols;
-                        let c = i % cols;
-                        let rect = Rect::from_min_size(base + Vec2::new(grid_x + c as f32 * SLOT_STEP, 22.0 + r as f32 * SLOT_STEP), Vec2::splat(SLOT_PX));
-                        paint_item_slot(ui, ctx, state, game, rect, i, true, &mut clicks, &mut hovered);
-                    }
-                }
-                let grid_x = (content_w - grid_w) * 0.5;
-                let main_y = top_h + 18.0;
-                ui.painter().text(base + Vec2::new(grid_x, main_y - 15.0), Align2::LEFT_TOP, "INVENTORY", FontId::new(10.0, egui::FontFamily::Proportional), COL_DIM);
-                if slots_len >= 36 {
-                    let player_start = slots_len - 36;
-                    let hot_start = slots_len - 9;
-                    for row in 0..3usize {
-                        for col in 0..9usize {
-                            let idx = player_start + row * 9 + col;
-                            let rect = Rect::from_min_size(base + Vec2::new(grid_x + col as f32 * SLOT_STEP, main_y + row as f32 * SLOT_STEP), Vec2::splat(SLOT_PX));
-                            paint_item_slot(ui, ctx, state, game, rect, idx, true, &mut clicks, &mut hovered);
-                        }
-                    }
-                    let hot_y = main_y + 3.0 * SLOT_STEP + 8.0;
-                    for col in 0..9usize {
-                        let idx = hot_start + col;
-                        let rect = Rect::from_min_size(base + Vec2::new(grid_x + col as f32 * SLOT_STEP, hot_y), Vec2::splat(SLOT_PX));
-                        paint_item_slot(ui, ctx, state, game, rect, idx, true, &mut clicks, &mut hovered);
-                    }
-                }
-                draw_tooltip_and_carried(ui, ctx, state, game, &hovered);
-                if !game.inventory.carried.is_empty() {
-                    let drop_rect = Rect::from_min_size(base + Vec2::new(content_w - 76.0, content_h - 28.0), Vec2::new(76.0, 24.0));
-                    let dr = ui.interact(drop_rect, ui.id().with("cont_drop"), Sense::click());
-                    ui.painter().rect_filled(drop_rect, CornerRadius::same(6), if dr.hovered() { COL_ORANGE } else { COL_PANEL_2 });
-                    ui.painter().text(drop_rect.center(), Align2::CENTER_CENTER, "Drop stack", FontId::new(12.0, egui::FontFamily::Proportional), if dr.hovered() { COL_BG } else { COL_TEXT });
-                    if dr.clicked() { drop_stack = true; }
-                }
-            });
-        });
-    if let Some((idx, _)) = hovered {
-        if let Some(n) = num_pressed {
-            let player_start = slots_len.saturating_sub(36);
-            if idx >= player_start {
-                clicks.push((idx as i16, n, 2));
-            }
-        }
-        // Q drops from the hovered slot (Ctrl+Q the whole stack), F swaps it with the offhand.
-        let has_item = game.inventory.slots.get(idx).map(|s| s.item.is_some()).unwrap_or(false);
-        if drop_pressed && has_item {
-            clicks.push((idx as i16, if drop_all { 1 } else { 0 }, 4));
-        }
-        if swap_pressed && slots_len >= 36 && game.inventory.carried.is_empty() {
-            clicks.push((idx as i16, 40, 2));
-        }
-    }
-    if drop_stack {
-        clicks.push((-999, 1, 0));
-    }
-    for (slot, button, mode) in clicks {
-        game.click_slot(slot, button, mode);
-    }
-    if close {
-        close_player_inventory_ui(state, game);
-    }
-    let _ = (screen, waited);
+    screens::dispatch(ctx, state, game);
 }
-
 
 // ===========================================================================
 // Death screen
@@ -3351,5 +3464,381 @@ fn draw_about_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Game, da
     });
     if save {
         save_settings(data_dir, &game.settings);
+    }
+}
+
+// ===========================================================================
+// Sign editor & book screens
+// ===========================================================================
+fn draw_sign_editor(ctx: &egui::Context, state: &mut UiState, game: &mut Game) {
+    if state.sign_edit.is_none() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let bg = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("sign_dim")));
+    bg.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 6, 10, 150));
+    let mut done = false;
+    egui::Area::new(egui::Id::new("sign_editor"))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            panel_frame().inner_margin(Margin::same(18)).show(ui, |ui| {
+                ui.set_width(448.0);
+                if let Some(ed) = state.sign_edit.as_mut() {
+                    let SignEditState { lines, focus, focus_req, front, hanging, needs_focus, .. } = ed;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if *front { "EDIT SIGN  -  FRONT" } else { "EDIT SIGN  -  BACK" })
+                                .size(13.0)
+                                .strong()
+                                .color(COL_ORANGE),
+                        );
+                        if *hanging {
+                            ui.label(tiny_label("HANGING SIGN", COL_DIM));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("  Done  ").strong().color(COL_BG))
+                                        .fill(COL_ORANGE)
+                                        .corner_radius(CornerRadius::same(7))
+                                        .stroke(Stroke::NONE),
+                                )
+                                .clicked()
+                            {
+                                done = true;
+                            }
+                        });
+                    });
+                    ui.label(RichText::new("Type up to four lines. Enter moves to the next line; Done or Esc saves.").size(11.5).color(COL_DIM));
+                    ui.add_space(6.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgb(62, 46, 32))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(14))
+                        .stroke(Stroke::new(2.0, Color32::from_rgb(110, 82, 54)))
+                        .show(ui, |ui| {
+                            ui.set_width(420.0);
+                            for i in 0..4 {
+                                let hint = match i {
+                                    0 => "Line 1",
+                                    1 => "Line 2",
+                                    2 => "Line 3",
+                                    _ => "Line 4",
+                                };
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut lines[i])
+                                        .hint_text(RichText::new(hint).color(Color32::from_rgb(150, 126, 100)))
+                                        .text_color(Color32::from_rgb(240, 230, 212))
+                                        .desired_width(416.0)
+                                        .font(FontId::new(17.0, egui::FontFamily::Monospace))
+                                        .margin(Margin::symmetric(6, 4)),
+                                );
+                                if resp.changed() && lines[i].chars().count() > 384 {
+                                    lines[i] = lines[i].chars().take(384).collect();
+                                }
+                                if *needs_focus && i == 0 {
+                                    resp.request_focus();
+                                    *needs_focus = false;
+                                }
+                                if *focus_req == i {
+                                    resp.request_focus();
+                                    *focus_req = usize::MAX;
+                                }
+                                let enter_here = ui.input(|k| k.key_pressed(egui::Key::Enter));
+                                if resp.has_focus() {
+                                    *focus = i;
+                                }
+                                // A single-line TextEdit surrenders focus on Enter, so move to the next
+                                // line from whichever field just lost focus.
+                                if enter_here && resp.lost_focus() && i < 3 {
+                                    *focus = i + 1;
+                                    *focus_req = i + 1;
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} of 4 lines used  -  empty lines stay blank on the sign",
+                            lines.iter().filter(|l| !l.is_empty()).count()
+                        ))
+                        .size(11.0)
+                        .color(COL_DIM),
+                    );
+                }
+            });
+        });
+    if done {
+        state.close_sign_edit(game, true);
+    }
+}
+
+enum BookUiAction {
+    None,
+    Prev,
+    Next,
+    AddPage,
+    DeletePage,
+    StartSign,
+    CancelSign,
+    Sign,
+    Done,
+}
+
+fn draw_book_editor(ctx: &egui::Context, state: &mut UiState, game: &mut Game) {
+    if state.book_edit.is_none() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let bg = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("book_dim")));
+    bg.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 6, 10, 150));
+    let mut action = BookUiAction::None;
+    egui::Area::new(egui::Id::new("book_editor"))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            panel_frame().inner_margin(Margin::same(18)).show(ui, |ui| {
+                ui.set_width(474.0);
+                if let Some(ed) = state.book_edit.as_mut() {
+                    let BookEditState { pages, page, title, signing, dirty, focus_req, .. } = ed;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(if *signing { "SIGN BOOK" } else { "WRITE BOOK" }).size(13.0).strong().color(COL_ORANGE));
+                        ui.label(tiny_label(&format!("PAGE {} / {}", *page + 1, pages.len()), COL_DIM));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if *signing {
+                                if ui.button("Cancel").clicked() {
+                                    action = BookUiAction::CancelSign;
+                                }
+                            } else if ui.button("Done").clicked() {
+                                action = BookUiAction::Done;
+                            }
+                        });
+                    });
+                    if *signing {
+                        ui.label(RichText::new("Give your book a title to sign it. Signed books can no longer be edited.").size(11.5).color(COL_DIM));
+                        ui.add_space(2.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(title)
+                                .hint_text("Book title")
+                                .desired_width(430.0)
+                                .char_limit(32),
+                        );
+                        if *focus_req == 99 {
+                            resp.request_focus();
+                            *focus_req = usize::MAX;
+                        }
+                        ui.add_space(4.0);
+                        let can_sign = !title.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                can_sign,
+                                egui::Button::new(RichText::new("  Finalize and Sign  ").strong().color(COL_BG))
+                                    .fill(COL_ORANGE)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(7)),
+                            )
+                            .clicked()
+                        {
+                            action = BookUiAction::Sign;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Signed books keep their pages and title; the server replaces the writable book with a written book.").size(11.0).color(COL_DIM));
+                    } else {
+                        Frame::NONE
+                            .fill(Color32::from_rgb(31, 35, 46))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .stroke(Stroke::new(1.0, COL_BORDER))
+                            .show(ui, |ui| {
+                                ui.set_width(430.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(&mut pages[*page])
+                                        .hint_text("Write on this page...")
+                                        .desired_width(428.0)
+                                        .desired_rows(13)
+                                        .font(FontId::new(15.0, egui::FontFamily::Monospace)),
+                                );
+                                if resp.changed() {
+                                    if pages[*page].chars().count() > 1024 {
+                                        pages[*page] = pages[*page].chars().take(1024).collect();
+                                    }
+                                    *dirty = true;
+                                }
+                                if *focus_req == 100 {
+                                    resp.request_focus();
+                                    *focus_req = usize::MAX;
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(*page > 0, egui::Button::new("<- Prev")).clicked() {
+                                action = BookUiAction::Prev;
+                            }
+                            if ui.add_enabled(*page + 1 < pages.len(), egui::Button::new("Next ->")).clicked() {
+                                action = BookUiAction::Next;
+                            }
+                            if ui.add_enabled(pages.len() < 100, egui::Button::new("+ New page")).clicked() {
+                                action = BookUiAction::AddPage;
+                            }
+                            if ui.add_enabled(pages.len() > 1, egui::Button::new("Delete page")).clicked() {
+                                action = BookUiAction::DeletePage;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if *page + 1 == pages.len()
+                                    && ui
+                                        .add(
+                                            egui::Button::new(RichText::new("  Sign  ").strong().color(COL_BG))
+                                                .fill(COL_ORANGE)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                {
+                                    action = BookUiAction::StartSign;
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / 1024 characters on this page  -  Sign on the last page seals the book; Esc saves unsigned",
+                                pages[*page].chars().count()
+                            ))
+                            .size(11.0)
+                            .color(COL_DIM),
+                        );
+                    }
+                }
+            });
+        });
+    match action {
+        BookUiAction::None => {}
+        BookUiAction::Prev => {
+            if let Some(ed) = state.book_edit.as_mut() {
+                if ed.page > 0 {
+                    ed.page -= 1;
+                    ed.focus_req = 100;
+                }
+            }
+        }
+        BookUiAction::Next => {
+            if let Some(ed) = state.book_edit.as_mut() {
+                if ed.page + 1 < ed.pages.len() {
+                    ed.page += 1;
+                    ed.focus_req = 100;
+                }
+            }
+        }
+        BookUiAction::AddPage => {
+            if let Some(ed) = state.book_edit.as_mut() {
+                if ed.pages.len() < 100 {
+                    ed.pages.push(String::new());
+                    ed.page = ed.pages.len() - 1;
+                    ed.focus_req = 100;
+                    ed.dirty = true;
+                }
+            }
+        }
+        BookUiAction::DeletePage => {
+            if let Some(ed) = state.book_edit.as_mut() {
+                if ed.pages.len() > 1 && ed.page < ed.pages.len() {
+                    ed.pages.remove(ed.page);
+                    if ed.page >= ed.pages.len() {
+                        ed.page = ed.pages.len() - 1;
+                    }
+                    ed.focus_req = 100;
+                    ed.dirty = true;
+                }
+            }
+        }
+        BookUiAction::StartSign => {
+            if let Some(ed) = state.book_edit.as_mut() {
+                ed.signing = true;
+                ed.focus_req = 99;
+            }
+        }
+        BookUiAction::CancelSign => {
+            if let Some(ed) = state.book_edit.as_mut() {
+                ed.signing = false;
+                ed.focus_req = 100;
+            }
+        }
+        BookUiAction::Sign => state.close_book_edit(game, true),
+        BookUiAction::Done => state.close_book_edit(game, false),
+    }
+}
+
+fn draw_book_viewer(ctx: &egui::Context, state: &mut UiState, game: &mut Game) {
+    let _ = game;
+    if state.book_view.is_none() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let bg = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("book_view_dim")));
+    bg.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 6, 10, 150));
+    let mut done = false;
+    let mut nav = 0i32;
+    egui::Area::new(egui::Id::new("book_viewer"))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            panel_frame().inner_margin(Margin::same(18)).show(ui, |ui| {
+                ui.set_width(474.0);
+                if let Some(bv) = state.book_view.as_ref() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if bv.title.is_empty() { "WRITTEN BOOK" } else { bv.title.as_str() })
+                                .size(15.0)
+                                .strong()
+                                .color(COL_ORANGE),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Done").clicked() {
+                                done = true;
+                            }
+                        });
+                    });
+                    if !bv.author.is_empty() {
+                        ui.label(RichText::new(format!("by {}", bv.author)).size(11.5).color(COL_DIM));
+                    }
+                    ui.add_space(4.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgb(31, 35, 46))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(14))
+                        .stroke(Stroke::new(1.0, COL_BORDER))
+                        .show(ui, |ui| {
+                            ui.set_width(430.0);
+                            ui.set_min_height(240.0);
+                            let page_text = bv.pages.get(bv.page).map(|s| s.as_str()).unwrap_or("");
+                            ui.add(egui::Label::new(RichText::new(page_text).size(15.0).color(COL_TEXT).monospace()).wrap());
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(bv.page > 0, egui::Button::new("<- Prev")).clicked() {
+                            nav = -1;
+                        }
+                        ui.label(RichText::new(format!("Page {} / {}", bv.page + 1, bv.pages.len().max(1))).size(12.0).color(COL_MUTED));
+                        if ui.add_enabled(bv.page + 1 < bv.pages.len(), egui::Button::new("Next ->")).clicked() {
+                            nav = 1;
+                        }
+                    });
+                    if bv.generation > 0 {
+                        ui.label(RichText::new(format!("Copy of copy (generation {})", bv.generation)).size(10.5).color(COL_DIM));
+                    }
+                }
+            });
+        });
+    if nav != 0 {
+        if let Some(bv) = state.book_view.as_mut() {
+            if nav < 0 && bv.page > 0 {
+                bv.page -= 1;
+            } else if nav > 0 && bv.page + 1 < bv.pages.len() {
+                bv.page += 1;
+            }
+        }
+    }
+    if done {
+        state.close_book_view();
     }
 }

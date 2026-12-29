@@ -71,8 +71,13 @@ models with native armor textures, main- and off-hand items, hurt flash and deat
 minecarts, boats, falling blocks, TNT, dropped items and projectiles, particles, third-person
 camera with your own armored body, first-person hand
 with held blocks and item sprites, live server resource-pack download & application,
-attacking/interacting with entities, survival inventory/crafting/chests, boss bars,
-scoreboards, titles, Microsoft sign-in, sound effects and singleplayer worlds.
+attacking/interacting with entities, survival inventory/crafting/chests, special container
+UIs (3x3 crafting table, anvil rename/repair, enchanting table, brewing stand, furnace family,
+grindstone, stonecutter, loom, cartography table, smithing table, crafter with slot toggles,
+villager trading with auto-fill/XP/uses, beacon powers, lectern reading, horse/donkey
+inventories), sign editing with in-world text rendering (standing, wall and hanging signs,
+vanilla font, dye colours, glow ink), book reading/editing/signing with up to 100 pages,
+boss bars, scoreboards, titles, Microsoft sign-in, sound effects and singleplayer worlds.
 
 Controls: WASD move, Space jump (double-tap for creative flight), Shift sneak/descend,
 Ctrl or double-tap W sprint, F swap main/offhand, Q / Ctrl+Q drop item / stack, F5 camera

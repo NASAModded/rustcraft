@@ -6,7 +6,7 @@
 ; After a successful (silent) install the [Run] entry starts the new version.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 #define AppName "RustCraft"
 #define AppPublisher "NASAModded"

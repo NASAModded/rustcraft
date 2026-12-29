@@ -195,7 +195,7 @@ impl App {
         }
 
         // --- perf tracking & optimizer ---
-        let overlays_block = ui.pause_open || ui.chat_open || ui.inventory_open || game.inventory.server_opened || !ui.pointer_locked || !window.has_focus();
+        let overlays_block = ui.pause_open || ui.chat_open || ui.inventory_open || game.inventory.server_opened || ui.overlay_active() || !ui.pointer_locked || !window.has_focus();
         let paused = !game.is_in_game() || overlays_block;
         let perf_dt_ms = raw_dt * 1000.0;
         if game.is_in_game() && self.frame_count > 3 {
@@ -305,6 +305,20 @@ impl App {
         let Some(game) = self.game.as_mut() else { return };
         let pressed = state == ElementState::Pressed;
         let in_game = game.is_in_game() && ui.screen == Screen::InGame;
+
+        // Sign editor / book overlays own the keyboard while open (text goes to egui).
+        if pressed && ui.overlay_active() {
+            if !repeat && code == KeyCode::Escape {
+                if ui.sign_edit.is_some() {
+                    ui.close_sign_edit(game, true);
+                } else if ui.book_edit.is_some() {
+                    ui.close_book_edit(game, false);
+                } else {
+                    ui.close_book_view();
+                }
+            }
+            return;
+        }
 
         // Global keys that work even when overlays are open.
         if pressed && !repeat && code == KeyCode::Escape {
@@ -530,9 +544,11 @@ impl ApplicationHandler for App {
                 self.mods = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let locked_modes = self.ui.as_ref().map(|u| u.pointer_locked || u.pause_open || u.chat_open || u.inventory_open || u.screen == Screen::Connecting).unwrap_or(false)
+                let locked_modes = self.ui.as_ref().map(|u| u.pointer_locked || u.pause_open || u.chat_open || u.inventory_open || u.overlay_active() || u.screen == Screen::Connecting).unwrap_or(false)
                     || self.game.as_ref().map(|g| g.inventory.server_opened).unwrap_or(false);
-                if !response.consumed || locked_modes || event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                let is_escape = event.physical_key == PhysicalKey::Code(KeyCode::Escape);
+                let typing = self.egui_ctx.egui_wants_keyboard_input();
+                if is_escape || (!typing && (!response.consumed || locked_modes)) {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         self.handle_keyboard(code, event.state, event.repeat);
                     }

@@ -557,6 +557,25 @@ pub struct RenderFeedback {
     pub has_rendered: bool,
 }
 
+/// Sign / hanging-sign text as sent to the renderer each frame.
+#[derive(Debug, Clone)]
+pub struct SignRenderData {
+    /// Block minimum corner in world space.
+    pub pos: [f32; 3],
+    /// Vanilla `AbstractSignBlock.getRotationDegrees(state)`.
+    pub rotation_deg: f32,
+    pub hanging: bool,
+    pub wall: bool,
+    pub front: [String; 4],
+    pub back: [String; 4],
+    pub front_color: [u8; 3],
+    pub back_color: [u8; 3],
+    pub front_glow: bool,
+    pub back_glow: bool,
+    /// Combined sky/block light brightness 0..1.
+    pub light: f32,
+}
+
 pub struct RenderBridge {
     pub frame: FrameData,
     pub mesh_ops: Vec<GpuMeshOp>,
@@ -574,6 +593,8 @@ pub struct RenderBridge {
     /// recreates the atlas texture and scene bind group from it.
     pub atlas_reload: Option<Vec<u8>>,
     pub screen_dimensions: [f32; 2],
+    /// Sign block-entity text for the in-world text renderer.
+    pub signs: Vec<SignRenderData>,
 }
 
 impl Default for RenderBridge {
@@ -593,6 +614,7 @@ impl Default for RenderBridge {
             item_tile_uploads: Vec::new(),
             atlas_reload: None,
             screen_dimensions: [1280.0, 720.0],
+            signs: Vec::new(),
         }
     }
 }

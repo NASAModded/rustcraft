@@ -222,11 +222,125 @@ fn skip_payload(r: &mut Reader, tag: u8, depth: usize) -> Result<()> {
 /// Extracts plain text from a Minecraft text component (NBT form).
 pub fn component_text(nbt: &Nbt) -> String {
     let mut out = String::new();
-    write_component(nbt, &mut out, 0);
+    write_component(nbt, &mut out, 0, None);
     out
 }
 
-fn write_component(nbt: &Nbt, out: &mut String, depth: usize) {
+/// Like [`component_text`] but resolves `translate` keys using the given vanilla language
+/// table (e.g. `assets/minecraft/lang/en_us.json`) with `%s` / `%1$s` argument substitution.
+pub fn component_text_lang(nbt: &Nbt, lang: &std::collections::HashMap<String, String>) -> String {
+    let mut out = String::new();
+    write_component(nbt, &mut out, 0, Some(lang));
+    out
+}
+
+/// Expands printf-style translation placeholders (`%s`, `%1$s`, `%%`) used by Minecraft lang files.
+pub fn expand_translation(pattern: &str, args: &[String]) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut next_arg = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '%' && i + 1 < chars.len() {
+            let n = chars[i + 1];
+            if n == '%' {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            if n == 's' {
+                if let Some(a) = args.get(next_arg) {
+                    out.push_str(a);
+                }
+                next_arg += 1;
+                i += 2;
+                continue;
+            }
+            if n.is_ascii_digit() {
+                let mut j = i + 1;
+                let mut num = 0usize;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    num = num * 10 + (chars[j] as u8 - b'0') as usize;
+                    j += 1;
+                }
+                if j + 1 < chars.len() && (chars[j] == '$' || chars[j] == '.') && chars[j + 1] == 's' {
+                    if num >= 1 {
+                        if let Some(a) = args.get(num - 1) {
+                            out.push_str(a);
+                        }
+                    }
+                    next_arg = num;
+                    i = j + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Flattens a JSON chat-component string (e.g. sign NBT `messages`) to plain text.
+pub fn flatten_json_text(s: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(s) {
+        Ok(v) => {
+            let mut out = String::new();
+            write_json_component(&v, &mut out, 0);
+            out
+        }
+        Err(_) => s.to_string(),
+    }
+}
+
+fn write_json_component(v: &serde_json::Value, out: &mut String, depth: usize) {
+    if depth > 24 {
+        return;
+    }
+    match v {
+        serde_json::Value::String(s) => out.push_str(s),
+        serde_json::Value::Array(items) => {
+            for it in items {
+                write_json_component(it, out, depth + 1);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(t) = map.get("text").and_then(|x| x.as_str()) {
+                out.push_str(t);
+            } else if let Some(t) = map.get("translate").and_then(|x| x.as_str()) {
+                let mut args: Vec<String> = Vec::new();
+                if let Some(serde_json::Value::Array(items)) = map.get("with") {
+                    for it in items {
+                        let mut s = String::new();
+                        write_json_component(it, &mut s, depth + 1);
+                        args.push(s);
+                    }
+                }
+                match t {
+                    "chat.square_brackets" => {
+                        out.push('[');
+                        out.push_str(args.first().map(String::as_str).unwrap_or(""));
+                        out.push(']');
+                    }
+                    _ => {
+                        for a in args {
+                            out.push_str(&a);
+                        }
+                    }
+                }
+            } else if let Some(fallback) = map.get("fallback").and_then(|x| x.as_str()) {
+                out.push_str(fallback);
+            }
+            if let Some(extra) = map.get("extra") {
+                write_json_component(extra, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn write_component(nbt: &Nbt, out: &mut String, depth: usize, lang: Option<&std::collections::HashMap<String, String>>) {
     if depth > 24 {
         return;
     }
@@ -234,7 +348,7 @@ fn write_component(nbt: &Nbt, out: &mut String, depth: usize) {
         Nbt::String(s) => out.push_str(s),
         Nbt::List(items) => {
             for it in items {
-                write_component(it, out, depth + 1);
+                write_component(it, out, depth + 1, lang);
             }
         }
         Nbt::Compound(_) => {
@@ -247,15 +361,22 @@ fn write_component(nbt: &Nbt, out: &mut String, depth: usize) {
                 if let Some(Nbt::List(items)) = nbt.get("with") {
                     for it in items {
                         let mut s = String::new();
-                        write_component(it, &mut s, depth + 1);
+                        write_component(it, &mut s, depth + 1, lang);
                         args.push(s);
                     }
                 } else if let Some(w) = nbt.get("with") {
                     let mut s = String::new();
-                    write_component(w, &mut s, depth + 1);
+                    write_component(w, &mut s, depth + 1, lang);
                     args.push(s);
                 }
                 let get = |i: usize| args.get(i).cloned().unwrap_or_default();
+                if let Some(pattern) = lang.and_then(|l| l.get(t)) {
+                    out.push_str(&expand_translation(pattern, &args));
+                    if let Some(extra) = nbt.get("extra") {
+                        write_component(extra, out, depth + 1, lang);
+                    }
+                    return;
+                }
                 match t {
                     "chat.type.text" | "chat.type.text.narrate" => {
                         out.push('<');
@@ -337,9 +458,31 @@ fn write_component(nbt: &Nbt, out: &mut String, depth: usize) {
                 let _ = contents;
             }
             if let Some(extra) = nbt.get("extra") {
-                write_component(extra, out, depth + 1);
+                write_component(extra, out, depth + 1, lang);
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_translation_placeholders() {
+        assert_eq!(expand_translation("Set the time to %s", &["1000".to_string()]), "Set the time to 1000");
+        assert_eq!(expand_translation("<%s> %s", &["Alex".to_string(), "hi".to_string()]), "<Alex> hi");
+        assert_eq!(expand_translation("%2$s then %1$s (100%%)", &["A".to_string(), "B".to_string()]), "B then A (100%)");
+    }
+
+    #[test]
+    fn component_text_resolves_lang_keys() {
+        let mut lang = std::collections::HashMap::new();
+        lang.insert("container.grindstone_title".to_string(), "Repair & Disenchant".to_string());
+        let nbt = Nbt::Compound(vec![("translate".into(), Nbt::String("container.grindstone_title".into()))]);
+        assert_eq!(component_text_lang(&nbt, &lang), "Repair & Disenchant");
+        // Without the language table the legacy fallback still yields the humanised key tail.
+        assert_eq!(component_text(&nbt), "grindstone title");
     }
 }
