@@ -124,24 +124,21 @@ struct SlotKeys {
     swap_f: bool,
 }
 
-fn read_slot_keys(ctx: &egui::Context) -> SlotKeys {
+fn read_slot_keys(ctx: &egui::Context, kb: &crate::keys::KeyBindings) -> SlotKeys {
     ctx.input(|i| {
-        let map = [
-            (egui::Key::Num1, 0i8),
-            (egui::Key::Num2, 1),
-            (egui::Key::Num3, 2),
-            (egui::Key::Num4, 3),
-            (egui::Key::Num5, 4),
-            (egui::Key::Num6, 5),
-            (egui::Key::Num7, 6),
-            (egui::Key::Num8, 7),
-            (egui::Key::Num9, 8),
-        ];
+        let pressed = |binding: &str| crate::keys::egui_key(binding).map(|k| i.key_pressed(k)).unwrap_or(false);
+        let mut num = None;
+        for n in 0..9usize {
+            if pressed(kb.hotbar_slot(n)) {
+                num = Some(n as i8);
+                break;
+            }
+        }
         SlotKeys {
-            num: map.iter().find(|(k, _)| i.key_pressed(*k)).map(|(_, n)| *n),
-            drop_q: i.key_pressed(egui::Key::Q),
+            num,
+            drop_q: pressed(&kb.drop),
             drop_all: i.modifiers.ctrl || i.modifiers.command,
-            swap_f: i.key_pressed(egui::Key::F),
+            swap_f: pressed(&kb.swap_offhand),
         }
     })
 }
@@ -160,7 +157,7 @@ fn finish_slots(
     // Number-key swaps / Q drop / F offhand swap work while hovering a slot, unless a text
     // field currently has keyboard focus.
     if !ctx.egui_wants_keyboard_input() {
-        let keys = read_slot_keys(ctx);
+        let keys = read_slot_keys(ctx, &game.settings.keybindings);
         if let Some((idx, _)) = hovered {
             if *idx >= player_start {
                 if let Some(n) = keys.num {

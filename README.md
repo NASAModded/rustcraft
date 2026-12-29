@@ -17,6 +17,10 @@ inside the client rather than being bolted on after the fact.
 | --- | --- |
 | ![Setup](docs/setup.png) | ![Download](docs/setup-download.png) |
 
+| Settings: Account, username (16-character limit) | Settings: rebindable controls |
+| --- | --- |
+| ![Account settings](docs/settings-account.png) | ![Controls settings](docs/settings-controls.png) |
+
 ![HUD: boss bar, title, scoreboard, remote player and vanilla lighting](docs/hud.png)
 
 | Singleplayer world (vanilla worldgen, hand + held block) | First-person hand |
@@ -422,8 +426,14 @@ On Linux/macOS, build the same crate; the built-in setup screen / `--download-as
   token is used for future joins (saved in `account.json`; tokens last about a day, sign in again when expired).
   `RUSTCRAFT_ACCESS_TOKEN` (Minecraft session access token) + `RUSTCRAFT_UUID` (32 hex characters) override the signed-in
   account when both are set.
-- Offline-mode servers need no account; the username is sent as-is.
+- Offline-mode servers need no account; the username is sent as-is. Change it in the Play panel or in
+  **Settings → Account** (main menu **Settings** button top-right, or `Esc` in-game): usernames are limited to
+  **16 characters** (Minecraft's limit) in the text field, in `settings.json`, via `--username`/`RUSTCRAFT_USERNAME`
+  and when connecting. The Account tab also shows the Microsoft sign-in state.
 - The **Hypixel** entry can be pinged; joining it needs a valid online-mode account.
+- **Settings:** the **Settings** button (top-right of the main menu) opens the same tabs as the in-game `Esc` menu —
+  Performance, Graphics & HUD, **Account** (username, Microsoft account status), **Controls** (rebindable keyboard
+  bindings, reset to defaults) and About/updates. `Esc` or **Back to menu** closes it.
 
 ### Installer & auto-updates
 
@@ -468,7 +478,14 @@ Useful flags: `--world <name>` (open or create a singleplayer world), `--ping ho
 
 ## Controls
 
-| Input | Action |
+All keyboard bindings can be changed in **Settings → Controls**: click a key button, then press the new
+key (`Esc` cancels); if the key is already used by another action, the two actions swap keys. **Reset to
+defaults** restores the table below, and bindings are saved in `settings.json` (`keybindings`). Settings
+opens from the **Settings** button in the top-right of the main menu or with `Esc` in-game. Rebound keys
+are used everywhere, including inventory/container shortcuts (hotbar slots, drop, offhand swap), the
+`F1` key hints overlay and the `F3` debug chip. Mouse buttons, `Esc`, `Enter` and `Shift`-click are fixed.
+
+| Input (default) | Action |
 | --- | --- |
 | `W A S D` | Move |
 | `Space` | Jump / swim up / climb ladder; **double-tap** to toggle creative flight |
@@ -501,7 +518,9 @@ src/
   launcher.rs          first-run setup / launcher: downloads the official 1.21.1 client jar from Mojang (progress, SHA-1), setup screen
   audio.rs             sound event table, asset-index/CDN download, Vorbis decode, mixer, synth fallback
   ui.rs                server list, Microsoft sign-in modal, HUD, boss bars, scoreboard, titles, chat,
-                       survival/creative inventory, sign editor, book editor/viewer, pause/options, About & updates tab
+                       survival/creative inventory, sign editor, book editor/viewer, Settings (Performance,
+                       Graphics & HUD, Account/username, Controls, About & updates) from menu or in-game pause
+  keys.rs              rebindable key bindings: defaults, action list, swap-on-conflict rebinding, key-name tables
   ui/screens.rs        special 1.21.1 container screens (anvil, beacon, brewing, furnace family, crafter, enchanting,
                        grindstone, cartography, smithing, stonecutter, loom, merchant, lectern, horse, crafting table)
   recipes.rs           update_recipes parser (skips all 1.21.1 recipe serializers), stonecutting list + vanilla sort order

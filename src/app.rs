@@ -431,6 +431,21 @@ impl App {
         let pressed = state == ElementState::Pressed;
         let in_game = game.is_in_game() && ui.screen == Screen::InGame;
 
+        // Key-binding capture (Settings -> Controls): the next key press becomes the binding.
+        if pressed && !repeat {
+            if let Some(action_id) = ui.binding_capture.clone() {
+                if code == KeyCode::Escape {
+                    ui.binding_capture = None;
+                } else if let Some(name) = crate::keys::key_name(code) {
+                    game.settings.keybindings.rebind(&action_id, &name);
+                    ui.binding_capture = None;
+                    crate::ui::save_settings(&self.data_dir, &game.settings);
+                }
+                return;
+            }
+        }
+        let kb = game.settings.keybindings.clone();
+
         // Sign editor / book overlays own the keyboard while open (text goes to egui).
         if pressed && ui.overlay_active() {
             if !repeat && code == KeyCode::Escape {
@@ -445,7 +460,7 @@ impl App {
             return;
         }
 
-        // Global keys that work even when overlays are open.
+        // Escape is fixed: close overlays / open the pause & settings screen.
         if pressed && !repeat && code == KeyCode::Escape {
             if ui.chat_open {
                 ui.chat_open = false;
@@ -472,11 +487,11 @@ impl App {
             }
             return;
         }
-        if pressed && !repeat && code == KeyCode::F3 {
+        if pressed && !repeat && kb.matches(&kb.debug, code) {
             ui.show_debug = !ui.show_debug;
             return;
         }
-        if pressed && !repeat && code == KeyCode::KeyE && (ui.inventory_open || game.inventory.server_opened) {
+        if pressed && !repeat && kb.matches(&kb.inventory, code) && (ui.inventory_open || game.inventory.server_opened) {
             ui.inventory_open = false;
             if game.inventory.server_opened || game.inventory.window_id != 0 {
                 game.close_inventory_screen();
@@ -484,7 +499,7 @@ impl App {
             ui.wants_pointer_lock = Some(true);
             return;
         }
-        if pressed && !repeat && code == KeyCode::F1 {
+        if pressed && !repeat && kb.matches(&kb.help, code) {
             ui.show_help = !ui.show_help;
             return;
         }
@@ -492,63 +507,66 @@ impl App {
             return;
         }
         // Tab list (works while cursor locked)
-        if code == KeyCode::Tab && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened {
+        if kb.matches(&kb.player_list, code) && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened {
             ui.show_tab = pressed;
             return;
         }
-        if !ui.pointer_locked || !pressed {
-            // releases / unlocking keys
-        }
-        if let Some(input) = Some(&mut game.input) {
+        {
             let active = ui.pointer_locked && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened && !game.dead;
-            match code {
-                KeyCode::KeyW => input.forward = pressed && active,
-                KeyCode::KeyS => input.back = pressed && active,
-                KeyCode::KeyA => input.left = pressed && active,
-                KeyCode::KeyD => input.right = pressed && active,
-                KeyCode::Space => {
-                    input.jump = pressed && active;
-                    if pressed && !repeat && active {
-                        game.on_key_space();
-                    }
-                }
-                KeyCode::ShiftLeft | KeyCode::ShiftRight => input.sneak = pressed && active,
-                KeyCode::ControlLeft | KeyCode::ControlRight => input.sprint = pressed && active,
-                _ => {}
+            let inp = &mut game.input;
+            if kb.matches(&kb.forward, code) {
+                inp.forward = pressed && active;
+            }
+            if kb.matches(&kb.back, code) {
+                inp.back = pressed && active;
+            }
+            if kb.matches(&kb.left, code) {
+                inp.left = pressed && active;
+            }
+            if kb.matches(&kb.right, code) {
+                inp.right = pressed && active;
+            }
+            if kb.matches(&kb.jump, code) {
+                inp.jump = pressed && active;
+            }
+            if kb.matches(&kb.sneak, code) {
+                inp.sneak = pressed && active;
+            }
+            if kb.matches(&kb.sprint, code) {
+                inp.sprint = pressed && active;
+            }
+            if kb.matches(&kb.jump, code) && pressed && !repeat && active {
+                game.on_key_space();
             }
         }
         if !pressed || repeat || !ui.pointer_locked || ui.pause_open || ui.chat_open || ui.inventory_open || game.inventory.server_opened || game.dead {
             return;
         }
-        match code {
-            KeyCode::KeyT => {
-                ui.chat_open = true;
-                ui.chat_input.clear();
-                ui.wants_pointer_lock = Some(false);
+        if kb.matches(&kb.chat, code) {
+            ui.chat_open = true;
+            ui.chat_input.clear();
+            ui.wants_pointer_lock = Some(false);
+        } else if kb.matches(&kb.command, code) {
+            ui.chat_open = true;
+            ui.chat_input = "/".into();
+            ui.wants_pointer_lock = Some(false);
+        } else if kb.matches(&kb.inventory, code) {
+            ui.inventory_open = true;
+            ui.inv_search.clear();
+            ui.wants_pointer_lock = Some(false);
+        } else if kb.matches(&kb.swap_offhand, code) {
+            game.swap_offhand();
+        } else if kb.matches(&kb.drop, code) {
+            game.drop_selected(ctrl_down);
+        } else if kb.matches(&kb.camera, code) {
+            game.cycle_camera();
+        } else {
+            for i in 0..9 {
+                if kb.matches(kb.hotbar_slot(i), code) {
+                    game.select_slot(i);
+                    break;
+                }
             }
-            KeyCode::Slash => {
-                ui.chat_open = true;
-                ui.chat_input = "/".into();
-                ui.wants_pointer_lock = Some(false);
-            }
-            KeyCode::KeyE => {
-                ui.inventory_open = true;
-                ui.inv_search.clear();
-                ui.wants_pointer_lock = Some(false);
-            }
-            KeyCode::KeyF => game.swap_offhand(),
-            KeyCode::KeyQ => game.drop_selected(ctrl_down),
-            KeyCode::F5 => game.cycle_camera(),
-            KeyCode::Digit1 | KeyCode::Numpad1 => game.select_slot(0),
-            KeyCode::Digit2 | KeyCode::Numpad2 => game.select_slot(1),
-            KeyCode::Digit3 | KeyCode::Numpad3 => game.select_slot(2),
-            KeyCode::Digit4 | KeyCode::Numpad4 => game.select_slot(3),
-            KeyCode::Digit5 | KeyCode::Numpad5 => game.select_slot(4),
-            KeyCode::Digit6 | KeyCode::Numpad6 => game.select_slot(5),
-            KeyCode::Digit7 | KeyCode::Numpad7 => game.select_slot(6),
-            KeyCode::Digit8 | KeyCode::Numpad8 => game.select_slot(7),
-            KeyCode::Digit9 | KeyCode::Numpad9 => game.select_slot(8),
-            _ => {}
         }
     }
 }

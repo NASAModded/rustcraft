@@ -86,12 +86,17 @@ inventories), sign editing with in-world text rendering (standing, wall and hang
 vanilla font, dye colours, glow ink), book reading/editing/signing with up to 100 pages,
 boss bars, scoreboards, titles, Microsoft sign-in, sound effects and singleplayer worlds.
 
-Controls: WASD move, Space jump (double-tap for creative flight), Shift sneak/descend,
-Ctrl or double-tap W sprint, F swap main/offhand, Q / Ctrl+Q drop item / stack, F5 camera
-(first/third person), LMB attack / break / pick up, RMB interact / place / use / split stacks,
-1-9/wheel hotbar, E inventory / crafting / containers (Shift-click quick-move, 1-9 swap,
-F offhand swap, Q drop), T or / chat/command, Tab player list, F3 optimizer overlay, F1 key
-help, Esc pause/Performance panel.
+Settings: click Settings (top-right of the main menu) or press Esc in-game. Tabs: Performance,
+Graphics & HUD, Account (change your username - limited to 16 characters - and see Microsoft
+account status), Controls (rebind keyboard controls) and About. Click a key button on the
+Controls tab, then press the new key; if the key is already in use the two actions swap keys.
+
+Controls (defaults; all keyboard actions are rebindable in Settings > Controls): WASD move,
+Space jump (double-tap for creative flight), Shift sneak/descend, Ctrl or double-tap W sprint,
+F swap main/offhand, Q / Ctrl+Q drop item / stack, F5 camera (first/third person), LMB attack /
+break / pick up, RMB interact / place / use / split stacks, 1-9/wheel hotbar, E inventory /
+crafting / containers (Shift-click quick-move, 1-9 swap, F offhand swap, Q drop), T or /
+chat/command, Tab player list, F3 optimizer overlay, F1 key help, Esc pause/back (fixed).
 
 Repository, releases and full documentation: https://github.com/NASAModded/rustcraft
 (README.md is also included in the install folder or next to this file.)

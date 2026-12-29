@@ -361,8 +361,8 @@ fn run_connection(
         threshold: -1,
     };
 
-    let username = opts.username.trim().to_string();
-    if username.is_empty() || username.len() > 16 {
+    let username = crate::perf::sanitize_username(&opts.username);
+    if username.is_empty() {
         bail!("username must be 1-16 characters");
     }
     let uuid = match opts.uuid.as_deref() {

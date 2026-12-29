@@ -3,6 +3,21 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+/// Vanilla Minecraft username limit (characters, not bytes).
+pub const MAX_USERNAME_LEN: usize = 16;
+
+/// Normalises a username: drops control characters, trims surrounding whitespace and enforces the
+/// 16-character limit. Used for the settings UI, `settings.json`, CLI/env overrides and connections.
+pub fn sanitize_username(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
+    cleaned.trim().chars().take(MAX_USERNAME_LEN).collect()
+}
+
+/// Enforces the username length limit without trimming (used while the user is still typing).
+pub fn clamp_username(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(MAX_USERNAME_LEN).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OptimizerMode {
     Quality,
@@ -55,6 +70,8 @@ pub struct Settings {
     pub sound_volume: f32,
     /// Check GitHub Releases for a newer RustCraft build on startup.
     pub auto_update: bool,
+    /// Rebindable keyboard controls (Settings -> Controls).
+    pub keybindings: crate::keys::KeyBindings,
 }
 
 impl Default for Settings {
@@ -80,6 +97,7 @@ impl Default for Settings {
             view_bob: true,
             sound_volume: 0.75,
             auto_update: true,
+            keybindings: crate::keys::KeyBindings::default(),
         }
     }
 }
@@ -115,6 +133,11 @@ impl Settings {
             OptimizerMode::Balanced => 1.0,
             OptimizerMode::Performance => 0.9,
         }
+    }
+    /// Clamps stored values with hard limits (the 16-character username, valid keybindings).
+    pub fn sanitize(&mut self) {
+        self.username = sanitize_username(&self.username);
+        self.keybindings.sanitize();
     }
 }
 
@@ -312,5 +335,34 @@ impl PerfTracker {
             self.sample_timer = 0.0;
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn username_is_limited_to_16_characters() {
+        assert_eq!(sanitize_username("  RustCraft  "), "RustCraft");
+        assert_eq!(sanitize_username("abcdefghijklmnopqrstuvwxyz"), "abcdefghijklmnop");
+        assert_eq!(sanitize_username("abcdefghijklmnopq").chars().count(), 16);
+        // 16 multi-byte characters are allowed; the limit counts characters, not bytes.
+        let wide = "あいうえおかきくけこさしすせそた";
+        let out = sanitize_username(&format!("{wide}ちつ"));
+        assert_eq!(out.chars().count(), 16);
+        assert!(out.starts_with("あいう"));
+        // Control characters (pasted newlines/tabs) are stripped.
+        assert_eq!(sanitize_username("Bob\n\tSmith"), "BobSmith");
+        assert_eq!(clamp_username("12345678901234567890"), "1234567890123456");
+    }
+
+    #[test]
+    fn settings_sanitize_clamps_username() {
+        let mut s = Settings::default();
+        s.username = "  averyveryverylongusername  ".into();
+        s.sanitize();
+        assert_eq!(s.username, "averyveryverylon");
+        assert_eq!(s.username.chars().count(), 16);
     }
 }

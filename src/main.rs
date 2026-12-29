@@ -3,6 +3,7 @@ mod app;
 mod audio;
 mod game;
 mod hybrid;
+mod keys;
 mod launcher;
 mod local;
 mod math;
@@ -241,8 +242,9 @@ fn main() {
     };
     let mut settings = ui::load_settings(&data_dir).unwrap_or_default();
     if let Some(u) = cli.username.clone().or_else(|| env_var("USERNAME")) {
-        if !u.trim().is_empty() {
-            settings.username = u;
+        let clean = crate::perf::sanitize_username(&u);
+        if !clean.is_empty() {
+            settings.username = clean;
         }
     }
     let opts = app::AppOptions {

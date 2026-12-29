@@ -127,6 +127,7 @@ pub enum Screen {
 pub enum OptionsTab {
     Performance,
     Graphics,
+    Account,
     Controls,
     About,
 }
@@ -246,6 +247,8 @@ pub struct UiState {
     pub ping_rx: Receiver<(String, Result<ServerStatus, String>)>,
     pub pause_open: bool,
     pub options_tab: OptionsTab,
+    /// Action id currently waiting for a key press in Settings -> Controls.
+    pub binding_capture: Option<String>,
     pub chat_open: bool,
     pub chat_input: String,
     pub inventory_open: bool,
@@ -320,6 +323,7 @@ impl UiState {
             ping_rx,
             pause_open: false,
             options_tab: OptionsTab::Performance,
+            binding_capture: None,
             chat_open: false,
             chat_input: String::new(),
             inventory_open: false,
@@ -424,7 +428,7 @@ impl UiState {
                 crate::mc::auth::AuthEvent::Status(s) => self.auth_status = s,
                 crate::mc::auth::AuthEvent::Done(acc) => {
                     acc.save(data_dir);
-                    game.settings.username = acc.name.clone();
+                    game.settings.username = crate::perf::sanitize_username(&acc.name);
                     save_settings(data_dir, &game.settings);
                     game.set_account(Some(acc.clone()));
                     self.account = Some(acc);
@@ -659,7 +663,9 @@ pub fn save_settings(dir: &PathBuf, settings: &crate::perf::Settings) {
 
 pub fn load_settings(dir: &PathBuf) -> Option<crate::perf::Settings> {
     let data = std::fs::read_to_string(dir.join("settings.json")).ok()?;
-    serde_json::from_str(&data).ok()
+    let mut settings: crate::perf::Settings = serde_json::from_str(&data).ok()?;
+    settings.sanitize();
+    Some(settings)
 }
 
 pub fn apply_style(ctx: &egui::Context) {
@@ -797,6 +803,9 @@ pub fn draw(
             ui_state.refresh_pings();
         }
         draw_menu(ctx, ui_state, game, data_dir);
+        if ui_state.pause_open {
+            draw_pause(ctx, ui_state, game, data_dir);
+        }
         return;
     }
     if ui_state.screen == Screen::Connecting {
@@ -891,6 +900,20 @@ fn draw_menu(ctx: &egui::Context, state: &mut UiState, game: &mut Game, data_dir
                 pill(ui, "1.21.1  -  PROTOCOL 767", COL_LIME);
                 if !state.gpu_name.is_empty() {
                     pill(ui, &state.gpu_name.clone(), COL_MUTED);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("  Settings  ").size(12.0).strong().color(COL_TEXT))
+                            .fill(COL_PANEL_2)
+                            .stroke(Stroke::new(1.0, COL_BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(84.0, 26.0)),
+                    )
+                    .on_hover_text("Account / username, graphics, controls and performance")
+                    .clicked()
+                {
+                    state.options_tab = OptionsTab::Account;
+                    state.pause_open = true;
                 }
             });
         });
@@ -1232,7 +1255,20 @@ fn draw_server_panel(outer: &mut egui::Ui, state: &mut UiState, game: &mut Game,
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(tiny_label("USERNAME", COL_DIM));
-                        if ui.add(egui::TextEdit::singleline(&mut game.settings.username).desired_width(150.0).char_limit(16)).changed() {
+                        let name_resp = ui.add(
+                            egui::TextEdit::singleline(&mut game.settings.username)
+                                .desired_width(150.0)
+                                .char_limit(crate::perf::MAX_USERNAME_LEN),
+                        );
+                        if name_resp.changed() {
+                            let clamped = crate::perf::clamp_username(&game.settings.username);
+                            if clamped != game.settings.username {
+                                game.settings.username = clamped;
+                            }
+                            save_settings(data_dir, &game.settings);
+                        }
+                        if name_resp.lost_focus() {
+                            game.settings.username = crate::perf::sanitize_username(&game.settings.username);
                             save_settings(data_dir, &game.settings);
                         }
                         if state.auth_rx.is_none() {
@@ -2044,7 +2080,7 @@ fn draw_hud(ctx: &egui::Context, ui: &mut UiState, game: &mut Game) {
         draw_tab_list(ctx, game);
     }
     if ui.show_help {
-        draw_key_hints(ctx, ui);
+        draw_key_hints(ctx, ui, game);
     }
 }
 
@@ -2356,13 +2392,27 @@ fn draw_tab_list(ctx: &egui::Context, game: &Game) {
         });
 }
 
-fn draw_key_hints(ctx: &egui::Context, state: &mut UiState) {
+fn draw_key_hints(ctx: &egui::Context, state: &mut UiState, game: &Game) {
+    let kb = &game.settings.keybindings;
+    let k = |b: &str| crate::keys::display_key(b);
+    let line1 = format!(
+        "{} {} {} {} move - {} jump / double-tap fly - {} sneak/descend - {} sprint (or double-tap {})",
+        k(&kb.forward), k(&kb.left), k(&kb.back), k(&kb.right), k(&kb.jump), k(&kb.sneak), k(&kb.sprint), k(&kb.forward)
+    );
+    let line2 = format!(
+        "LMB break / attack - RMB place / use / interact - {} / wheel hotbar - {} inventory / container - {} chat / {} command",
+        k(kb.hotbar_slot(0)), k(&kb.inventory), k(&kb.chat), k(&kb.command)
+    );
+    let line3 = format!(
+        "{} swap main/offhand - {} drop item (Ctrl+{} stack) - {} camera - {} debug overlay - {} player list - {} key help - Esc pause",
+        k(&kb.swap_offhand), k(&kb.drop), k(&kb.drop), k(&kb.camera), k(&kb.debug), k(&kb.player_list), k(&kb.help)
+    );
     egui::Area::new(egui::Id::new("key_hints"))
         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             Frame::NONE.fill(Color32::from_rgba_unmultiplied(8, 10, 14, 190)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).stroke(Stroke::new(1.0, COL_BORDER)).show(ui, |ui| {
-                ui.label(RichText::new("WASD move - Space jump / double-tap fly - Shift sneak/descend - Ctrl sprint (or double-tap W)\nLMB break / attack - RMB place / use / interact - 1-9 / wheel hotbar - E inventory / container - T chat\nF swap main/offhand - Q drop item (Ctrl+Q stack) - F5 camera - F3 debug overlay - Tab player list - Esc pause").size(12.0).color(COL_MUTED));
+                ui.label(RichText::new(format!("{line1}\n{line2}\n{line3}")).size(12.0).color(COL_MUTED));
                 if ui.small_button("Hide").clicked() {
                     state.show_help = false;
                 }
@@ -2403,7 +2453,8 @@ fn draw_debug_overlay(ctx: &egui::Context, state: &mut UiState, game: &Game) {
                             ui.label(RichText::new(format!("{} chunks - {:.0}% culled", fb.visible_chunks, culled_pct)).size(11.0).color(COL_MUTED).monospace());
                         });
                         if !state.show_debug {
-                            if ui.add(egui::Button::new(RichText::new("F3").size(10.0).color(COL_DIM)).frame(false)).on_hover_text("Detailed optimizer overlay").clicked() {
+                            let dbg_key = crate::keys::display_key(&game.settings.keybindings.debug);
+                            if ui.add(egui::Button::new(RichText::new(dbg_key).size(10.0).color(COL_DIM)).frame(false)).on_hover_text("Detailed optimizer overlay").clicked() {
                                 state.show_debug = true;
                             }
                         }
@@ -2479,7 +2530,14 @@ fn draw_debug_overlay(ctx: &egui::Context, state: &mut UiState, game: &Game) {
                             }
                         }
                         ui.separator();
-                        ui.label(RichText::new("F3 hides this overlay - Esc opens Performance settings").size(11.0).color(COL_DIM));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} hides this overlay - Esc opens Performance settings (rebind keys in Settings > Controls)",
+                                crate::keys::display_key(&game.settings.keybindings.debug)
+                            ))
+                            .size(11.0)
+                            .color(COL_DIM),
+                        );
                     });
             });
     }
@@ -2523,14 +2581,14 @@ fn draw_creative_inventory(ctx: &egui::Context, state: &mut UiState, game: &mut 
                     ui.label(RichText::new("CREATIVE INVENTORY").size(15.0).strong().color(COL_ORANGE));
                     ui.label(RichText::new(format!("-> hotbar slot {}", game.selected_slot + 1)).size(12.0).color(COL_MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Close  [E]").clicked() {
+                        if ui.button(format!("Close  [{}]", crate::keys::display_key(&game.settings.keybindings.inventory))).clicked() {
                             close = true;
                         }
                     });
                 });
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut state.inv_search).hint_text("Search items...").desired_width(260.0));
-                    ui.label(RichText::new("Click an item to put it in the selected hotbar slot. Press 1-9 or scroll to change the slot.").size(12.0).color(COL_DIM));
+                    ui.label(RichText::new("Click an item to put it in the selected hotbar slot. Press the hotbar keys or scroll to change the slot.").size(12.0).color(COL_DIM));
                 });
                 ui.separator();
                 let q = state.inv_search.trim().to_lowercase();
@@ -2740,17 +2798,16 @@ fn draw_survival_inventory(ctx: &egui::Context, state: &mut UiState, game: &mut 
     let mut hovered: Option<(usize, Pos2)> = None;
     let mut close = false;
     let mut drop_stack = false;
+    let kb = game.settings.keybindings.clone();
     let (num_pressed, shift_down, drop_pressed, drop_all, swap_pressed) = ctx.input(|i| {
-        let map = [
-            (egui::Key::Num1, 0i8), (egui::Key::Num2, 1), (egui::Key::Num3, 2), (egui::Key::Num4, 3),
-            (egui::Key::Num5, 4), (egui::Key::Num6, 5), (egui::Key::Num7, 6), (egui::Key::Num8, 7), (egui::Key::Num9, 8),
-        ];
+        let pressed = |binding: &str| crate::keys::egui_key(binding).map(|k| i.key_pressed(k)).unwrap_or(false);
+        let num = (0..9usize).find(|&n| pressed(kb.hotbar_slot(n))).map(|n| n as i8);
         (
-            map.iter().find(|(k, _)| i.key_pressed(*k)).map(|(_, n)| *n),
+            num,
             i.modifiers.shift,
-            i.key_pressed(egui::Key::Q),
+            pressed(&kb.drop),
             i.modifiers.ctrl || i.modifiers.command,
-            i.key_pressed(egui::Key::F),
+            pressed(&kb.swap_offhand),
         )
     });
     egui::Area::new(egui::Id::new("survival_inv"))
@@ -2766,7 +2823,7 @@ fn draw_survival_inventory(ctx: &egui::Context, state: &mut UiState, game: &mut 
                 let close_rect = Rect::from_min_size(base + Vec2::new(content_w - 84.0, -4.0), Vec2::new(84.0, 24.0));
                 let close_resp = ui.interact(close_rect, ui.id().with("inv_close"), Sense::click());
                 ui.painter().rect_filled(close_rect, CornerRadius::same(6), if close_resp.hovered() { COL_PANEL_2 } else { Color32::TRANSPARENT });
-                ui.painter().text(close_rect.center(), Align2::CENTER_CENTER, "Close [E]", FontId::new(12.0, egui::FontFamily::Proportional), if close_resp.hovered() { COL_ORANGE } else { COL_MUTED });
+                ui.painter().text(close_rect.center(), Align2::CENTER_CENTER, format!("Close [{}]", crate::keys::display_key(&kb.inventory)), FontId::new(12.0, egui::FontFamily::Proportional), if close_resp.hovered() { COL_ORANGE } else { COL_MUTED });
                 if close_resp.clicked() { close = true; }
 
                 let cell = |x: f32, y: f32| Rect::from_min_size(base + Vec2::new(x, y), Vec2::splat(SLOT_PX));
@@ -2915,9 +2972,11 @@ fn draw_death(ctx: &egui::Context, state: &mut UiState, game: &mut Game) {
 fn draw_pause(ctx: &egui::Context, state: &mut UiState, game: &mut Game, data_dir: &PathBuf) {
     let screen = ctx.content_rect();
     let bg = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("pause_dim")));
-    bg.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(5, 7, 11, 150));
+    bg.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(5, 7, 11, 170));
     let w = 880.0f32.min(screen.width() - 40.0);
     let h = 672.0f32.min(screen.height() - 32.0);
+    // Opened as the in-game pause menu, or as Settings from the main menu.
+    let in_game = game.is_in_game() && state.screen == Screen::InGame;
     let mut close = false;
     let mut disconnect = false;
     egui::Area::new(egui::Id::new("pause_card"))
@@ -2929,31 +2988,47 @@ fn draw_pause(ctx: &egui::Context, state: &mut UiState, game: &mut Game, data_di
                 ui.set_height(h);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("GAME PAUSED").size(12.0).strong().color(COL_ORANGE));
-                        let title = if !state.connecting_address.is_empty() { state.connecting_address.clone() } else { format!("Connected as {}", game.settings.username) };
-                        ui.label(RichText::new(title).size(20.0).strong().color(COL_TEXT));
+                        if in_game {
+                            ui.label(RichText::new("GAME PAUSED").size(12.0).strong().color(COL_ORANGE));
+                            let title = if !state.connecting_address.is_empty() { state.connecting_address.clone() } else { format!("Connected as {}", game.settings.username) };
+                            ui.label(RichText::new(title).size(20.0).strong().color(COL_TEXT));
+                        } else {
+                            ui.label(RichText::new("SETTINGS").size(12.0).strong().color(COL_ORANGE));
+                            ui.label(RichText::new(format!("RustCraft {}  -  account, graphics, controls & performance", env!("CARGO_PKG_VERSION"))).size(20.0).strong().color(COL_TEXT));
+                        }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("  Resume  ").strong().color(COL_BG)).fill(COL_LIME).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(110.0, 36.0))).clicked() {
+                        if in_game {
+                            if ui.add(egui::Button::new(RichText::new("  Resume  ").strong().color(COL_BG)).fill(COL_LIME).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(110.0, 36.0))).clicked() {
+                                close = true;
+                            }
+                            if ui.add(egui::Button::new(RichText::new("Disconnect").color(COL_DANGER)).fill(COL_PANEL_2).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(110.0, 36.0))).clicked() {
+                                disconnect = true;
+                            }
+                        } else if ui.add(egui::Button::new(RichText::new("  Back to menu  ").strong().color(COL_BG)).fill(COL_LIME).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(140.0, 36.0))).clicked() {
                             close = true;
-                        }
-                        if ui.add(egui::Button::new(RichText::new("Disconnect").color(COL_DANGER)).fill(COL_PANEL_2).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(110.0, 36.0))).clicked() {
-                            disconnect = true;
                         }
                     });
                 });
                 ui.add_space(6.0);
                 // Tabs
                 ui.horizontal(|ui| {
-                    for (tab, label) in [(OptionsTab::Performance, "Performance"), (OptionsTab::Graphics, "Graphics & HUD"), (OptionsTab::Controls, "Controls"), (OptionsTab::About, "About")] {
+                    for (tab, label) in [
+                        (OptionsTab::Performance, "Performance"),
+                        (OptionsTab::Graphics, "Graphics & HUD"),
+                        (OptionsTab::Account, "Account"),
+                        (OptionsTab::Controls, "Controls"),
+                        (OptionsTab::About, "About"),
+                    ] {
                         let active = state.options_tab == tab;
-                        let btn = egui::Button::new(RichText::new(label).size(14.0).strong().color(if active { COL_BG } else { COL_TEXT }))
+                        let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(if active { COL_BG } else { COL_TEXT }))
                             .fill(if active { COL_ORANGE } else { COL_PANEL_2 })
                             .stroke(if active { Stroke::NONE } else { Stroke::new(1.0, COL_BORDER) })
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(132.0, 34.0));
+                            .min_size(Vec2::new(122.0, 34.0));
                         if ui.add(btn).clicked() {
                             state.options_tab = tab;
+                            state.binding_capture = None;
                         }
                     }
                 });
@@ -2961,18 +3036,23 @@ fn draw_pause(ctx: &egui::Context, state: &mut UiState, game: &mut Game, data_di
                 egui::ScrollArea::vertical().id_salt("options_scroll").auto_shrink([false, false]).show(ui, |ui| match state.options_tab {
                     OptionsTab::Performance => draw_performance_tab(ui, state, game, data_dir),
                     OptionsTab::Graphics => draw_graphics_tab(ui, state, game, data_dir),
-                    OptionsTab::Controls => draw_controls_tab(ui),
+                    OptionsTab::Account => draw_account_tab(ui, state, game, data_dir),
+                    OptionsTab::Controls => draw_controls_tab(ui, state, game, data_dir),
                     OptionsTab::About => draw_about_tab(ui, state, game, data_dir),
                 });
             });
         });
     if close {
         state.pause_open = false;
-        state.wants_pointer_lock = Some(true);
+        state.binding_capture = None;
+        if in_game {
+            state.wants_pointer_lock = Some(true);
+        }
         save_settings(data_dir, &game.settings);
     }
     if disconnect {
         state.pause_open = false;
+        state.binding_capture = None;
         state.screen = Screen::Menu;
         save_settings(data_dir, &game.settings);
         game.disconnect_to_menu();
@@ -3177,37 +3257,34 @@ fn draw_graphics_tab(outer: &mut egui::Ui, _state: &mut UiState, game: &mut Game
             ui.label(RichText::new(audio_note).size(11.5).color(COL_DIM));
             ui.add_space(6.0);
             ui.separator();
-            ui.label(RichText::new("ACCOUNT & SERVER").size(11.0).strong().color(COL_DIM));
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Username").size(13.0).color(COL_MUTED));
-                changed |= ui.add(egui::TextEdit::singleline(&mut game.settings.username).desired_width(180.0)).changed();
-            });
-            ui.label(RichText::new("Takes effect on the next connection. Online-mode servers use RUSTCRAFT_ACCESS_TOKEN + RUSTCRAFT_UUID.").size(11.5).color(COL_DIM));
+            ui.label(
+                RichText::new(format!(
+                    "Username, offline-mode name and Microsoft account live on the Account tab (username max {} characters).",
+                    crate::perf::MAX_USERNAME_LEN
+                ))
+                .size(11.5)
+                .color(COL_DIM),
+            );
         });
         ui.add_space(8.0);
         ui.allocate_ui_with_layout(Vec2::new(390.0, 0.0), Layout::top_down(Align::LEFT), |ui| {
             Frame::NONE.fill(Color32::from_rgb(12, 14, 19)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, COL_BORDER)).show(ui, |ui| {
                 ui.set_width(368.0);
                 ui.label(RichText::new("KEYBOARD & MOUSE").size(11.0).strong().color(COL_LIME));
+                let kb = &game.settings.keybindings;
+                let k = |b: &str| crate::keys::display_key(b);
                 let lines = [
-                    "W A S D - move",
-                    "Space - jump / swim up; double-tap for creative flight",
-                    "Shift - sneak / fly down; Ctrl - sprint (or double-tap W)",
-                    "F - swap selected hotbar item with the offhand (in inventory: hovered slot)",
-                    "Q - drop one item (Ctrl+Q: whole stack; in inventory: hovered slot)",
-                    "Left mouse - break block (hold to repeat)",
-                    "Right mouse - place selected block",
-                    "1-9 / mouse wheel - choose hotbar slot",
-                    "E - inventory, crafting & containers (click to move, Shift-click to quick-move)",
-                    "T or / - open chat / command input",
-                    "Enter - send chat or command",
-                    "Tab (hold) - player list",
-                    "F5 - cycle camera (first person / third person back / front)",
-                    "F3 - detailed optimizer & debug overlay",
-                    "Esc - pause menu / release mouse",
+                    format!("{} {} {} {} - move   {} - jump   {} - sneak", k(&kb.forward), k(&kb.left), k(&kb.back), k(&kb.right), k(&kb.jump), k(&kb.sneak)),
+                    format!("{} - sprint (or double-tap {})   {} - camera   {} - debug overlay", k(&kb.sprint), k(&kb.forward), k(&kb.camera), k(&kb.debug)),
+                    format!("{} - inventory / containers   {} - chat   {} - command   {} - player list", k(&kb.inventory), k(&kb.chat), k(&kb.command), k(&kb.player_list)),
+                    format!("{} - swap offhand   {} - drop item (Ctrl: stack)   {} - key help", k(&kb.swap_offhand), k(&kb.drop), k(&kb.help)),
+                    "Left mouse - break / attack (hold)   Right mouse - place / use / interact".into(),
+                    "Mouse wheel - choose hotbar slot   Enter - send chat   Shift-click - quick-move".into(),
+                    "Double-tap jump - toggle creative flight   Double-tap forward - sprint".into(),
+                    "Rebind keyboard keys on the Controls tab - mouse buttons and Esc are fixed.".into(),
                 ];
                 for l in lines {
-                    ui.label(RichText::new(l).size(12.0).color(COL_MUTED));
+                    ui.label(RichText::new(l).size(11.5).color(COL_MUTED));
                 }
             });
         });
@@ -3217,36 +3294,218 @@ fn draw_graphics_tab(outer: &mut egui::Ui, _state: &mut UiState, game: &mut Game
     }
 }
 
-fn draw_controls_tab(outer: &mut egui::Ui) {
-    outer.label(RichText::new("CONTROLS").size(11.0).strong().color(COL_DIM));
-    let rows = [
-        ("Move", "W / A / S / D"),
-        ("Jump / swim up", "Space"),
-        ("Sneak / descend", "Left Shift"),
-        ("Sprint", "Left Ctrl (or double-tap W)"),
-        ("Toggle flight (creative)", "Double-tap Space"),
-        ("Swap with offhand", "F (or F over an inventory slot)"),
-        ("Drop item / stack", "Q / Ctrl+Q (over a slot in the inventory)"),
-        ("Break block", "Left mouse (hold)"),
-        ("Place block / use item", "Right mouse"),
-        ("Select hotbar slot", "1-9 or mouse wheel"),
-        ("Creative inventory", "E"),
-        ("Chat / command", "T or /"),
-        ("Player list", "Hold Tab"),
-        ("Debug / optimizer overlay", "F3"),
-        ("Pause / release cursor", "Esc"),
-        ("Jump to top of server list", "Mouse wheel"),
-    ];
-    egui::Grid::new("controls_grid").num_columns(2).spacing([28.0, 8.0]).show(outer, |ui| {
-        for (name, key) in rows {
-            ui.label(RichText::new(name).size(13.0).color(COL_MUTED));
-            ui.label(RichText::new(key).size(13.0).color(COL_TEXT).strong().monospace());
-            ui.end_row();
+fn draw_account_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Game, data_dir: &PathBuf) {
+    let mut changed = false;
+    let max_len = crate::perf::MAX_USERNAME_LEN;
+    outer.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(Vec2::new(400.0, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.label(RichText::new("USERNAME").size(11.0).strong().color(COL_LIME));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Username").size(13.0).color(COL_MUTED));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut game.settings.username)
+                        .hint_text("RustCraft")
+                        .desired_width(180.0)
+                        .char_limit(max_len),
+                );
+                if resp.changed() {
+                    let clamped = crate::perf::clamp_username(&game.settings.username);
+                    if clamped != game.settings.username {
+                        game.settings.username = clamped;
+                    }
+                    changed = true;
+                }
+                if resp.lost_focus() {
+                    game.settings.username = crate::perf::sanitize_username(&game.settings.username);
+                    changed = true;
+                }
+                let len = game.settings.username.chars().count();
+                let counter_col = if len >= max_len { COL_AMBER } else { COL_DIM };
+                ui.label(RichText::new(format!("{len} / {max_len}")).size(11.5).color(counter_col).monospace());
+            });
+            ui.label(
+                RichText::new("Used on offline-mode servers and in singleplayer. Up to 16 characters; the field and settings.json are clamped to 16. Takes effect on the next connection.")
+                    .size(11.5)
+                    .color(COL_DIM),
+            );
+            if game.settings.username.trim().is_empty() {
+                ui.label(RichText::new("Enter a username - offline connections need 1-16 characters.").size(11.5).color(COL_AMBER));
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(RichText::new("MICROSOFT ACCOUNT").size(11.0).strong().color(COL_LIME));
+            ui.add_space(2.0);
+            match state.account.clone() {
+                Some(acc) => {
+                    ui.horizontal(|ui| {
+                        pill(ui, &format!("MICROSOFT: {}", acc.name.to_uppercase()), COL_LIME);
+                        let fresh = if acc.is_fresh() { "session ready for online-mode servers" } else { "token expired - sign in again before joining online servers" };
+                        ui.label(RichText::new(fresh).size(11.5).color(if acc.is_fresh() { COL_DIM } else { COL_AMBER }));
+                    });
+                    ui.label(
+                        RichText::new("Online-mode servers use your Microsoft profile name. The username above stays set for offline servers and singleplayer. Sign out or switch accounts from the main menu Play panel.")
+                            .size(11.5)
+                            .color(COL_DIM),
+                    );
+                }
+                None => {
+                    ui.label(
+                        RichText::new("Not signed in. Use \u{201c}Sign in with Microsoft\u{201d} in the main menu Play panel to play on online-mode servers.")
+                            .size(12.0)
+                            .color(COL_MUTED),
+                    );
+                    ui.label(RichText::new("Offline-mode servers and singleplayer need no account - they use the username above.").size(11.5).color(COL_DIM));
+                }
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(RichText::new("ENVIRONMENT OVERRIDES").size(11.0).strong().color(COL_LIME));
+            ui.label(RichText::new("Online-mode credentials can also be supplied with RUSTCRAFT_ACCESS_TOKEN + RUSTCRAFT_UUID.").size(11.5).color(COL_DIM));
+        });
+        ui.add_space(8.0);
+        ui.allocate_ui_with_layout(Vec2::new(390.0, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            Frame::NONE
+                .fill(Color32::from_rgb(12, 14, 19))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .stroke(Stroke::new(1.0, COL_BORDER))
+                .show(ui, |ui| {
+                    ui.set_width(368.0);
+                    ui.label(RichText::new("HOW THE USERNAME IS USED").size(11.0).strong().color(COL_LIME));
+                    ui.add_space(2.0);
+                    let rows = [
+                        ("Singleplayer", "Shown in chat and the player list of local worlds."),
+                        ("Offline-mode servers", "Sent as your player name when no Microsoft account is signed in."),
+                        ("Online-mode servers", "Your Microsoft profile name is used instead (sign in from the main menu)."),
+                        ("Player list & chat", "Other players see this name in the tab list and in chat messages."),
+                        ("Length", "1-16 characters; the field, settings.json and connections all enforce the limit."),
+                    ];
+                    for (title, detail) in rows {
+                        ui.label(RichText::new(title).size(12.5).strong().color(COL_TEXT));
+                        ui.label(RichText::new(detail).size(11.5).color(COL_MUTED));
+                        ui.add_space(3.0);
+                    }
+                });
+        });
+    });
+    if changed {
+        save_settings(data_dir, &game.settings);
+    }
+}
+
+fn binding_row(
+    ui: &mut egui::Ui,
+    spec: &crate::keys::ActionSpec,
+    state: &UiState,
+    kb: &crate::keys::KeyBindings,
+    start_capture: &mut Option<String>,
+) {
+    let capturing = state.binding_capture.as_deref() == Some(spec.id);
+    ui.horizontal(|ui| {
+        let (label_rect, _) = ui.allocate_exact_size(Vec2::new(220.0, 23.0), Sense::hover());
+        ui.painter().text(
+            label_rect.left_center(),
+            Align2::LEFT_CENTER,
+            spec.label,
+            FontId::new(13.0, egui::FontFamily::Proportional),
+            COL_TEXT,
+        );
+        if capturing {
+            ui.label(RichText::new("Press a key...  (Esc cancels)").size(12.0).strong().color(COL_AMBER));
+        } else {
+            let label = crate::keys::display_key(kb.get(spec.id));
+            let btn = egui::Button::new(RichText::new(format!("  {label}  ")).size(12.0).strong().color(COL_TEXT).monospace())
+                .fill(COL_PANEL_2)
+                .stroke(Stroke::new(1.0, COL_BORDER))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(96.0, 22.0));
+            if ui
+                .add(btn)
+                .on_hover_text(format!("{}\nClick, then press the new key.", spec.blurb))
+                .clicked()
+            {
+                *start_capture = Some(spec.id.to_string());
+            }
         }
     });
-    outer.add_space(8.0);
-    outer.separator();
-    outer.label(RichText::new("Tip: while flying, hold Space to rise and Shift to descend.").size(12.0).color(COL_DIM));
+}
+
+fn draw_controls_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Game, data_dir: &PathBuf) {
+    let kb = game.settings.keybindings.clone();
+    let mut start_capture: Option<String> = None;
+    let mut reset = false;
+    outer.horizontal_top(|ui| {
+        // Left column: gameplay bindings.
+        ui.allocate_ui_with_layout(Vec2::new(432.0, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("KEYBOARD BINDINGS").size(11.0).strong().color(COL_LIME));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Reset to defaults").clicked() {
+                        reset = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new("Click a key button, then press the new key. Esc cancels. If the key is already in use, the two actions swap keys.")
+                    .size(11.0)
+                    .color(COL_DIM),
+            );
+            ui.add_space(2.0);
+            for spec in crate::keys::ACTIONS.iter().filter(|s| !s.hotbar) {
+                binding_row(ui, spec, state, &kb, &mut start_capture);
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Mouse buttons, Esc, Enter and Shift-click are fixed (see right).").size(11.0).color(COL_DIM));
+        });
+        ui.add_space(8.0);
+        // Right column: hotbar slots + fixed controls.
+        ui.allocate_ui_with_layout(Vec2::new(390.0, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            Frame::NONE
+                .fill(Color32::from_rgb(12, 14, 19))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .stroke(Stroke::new(1.0, COL_BORDER))
+                .show(ui, |ui| {
+                    ui.set_width(368.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new("HOTBAR SLOTS").size(11.0).strong().color(COL_LIME));
+                    for spec in crate::keys::ACTIONS.iter().filter(|s| s.hotbar) {
+                        binding_row(ui, spec, state, &kb, &mut start_capture);
+                    }
+                });
+            ui.add_space(8.0);
+            Frame::NONE
+                .fill(Color32::from_rgb(12, 14, 19))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .stroke(Stroke::new(1.0, COL_BORDER))
+                .show(ui, |ui| {
+                    ui.set_width(368.0);
+                    ui.label(RichText::new("FIXED CONTROLS").size(11.0).strong().color(COL_LIME));
+                    let lines = [
+                        "Left mouse - attack / break blocks (hold); pick up, place and swap items in inventories",
+                        "Right mouse - place block, use item or interact; split stacks in inventories",
+                        "Mouse wheel - select hotbar slot in game; scroll the server list in menus",
+                        "Esc - pause / settings, close screens, cancel key capture",
+                        "Enter - send chat or command; Shift-click - quick-move stacks",
+                        "Double-tap jump - toggle creative flight; double-tap forward - sprint",
+                    ];
+                    for l in lines {
+                        ui.label(RichText::new(l).size(11.5).color(COL_MUTED));
+                    }
+                });
+        });
+    });
+    if let Some(id) = start_capture {
+        state.binding_capture = Some(id);
+    }
+    if reset {
+        game.settings.keybindings.reset_defaults();
+        state.binding_capture = None;
+        save_settings(data_dir, &game.settings);
+    }
 }
 
 // ===========================================================================
