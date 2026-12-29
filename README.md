@@ -21,6 +21,10 @@ inside the client rather than being bolted on after the fact.
 | --- | --- |
 | ![Account settings](docs/settings-account.png) | ![Controls settings](docs/settings-controls.png) |
 
+| Fast clouds: vanilla 12×12-block cell layout | Realistic volumetric clouds |
+| --- | --- |
+| ![Fast clouds](docs/clouds-fast.png) | ![Volumetric clouds](docs/clouds-hd.png) |
+
 ![HUD: boss bar, title, scoreboard, remote player and vanilla lighting](docs/hud.png)
 
 | Singleplayer world (vanilla worldgen, hand + held block) | First-person hand |
@@ -127,20 +131,28 @@ inside the client rather than being bolted on after the fact.
   opacity (82% default, 87% with Advanced Lighting) and a stronger Fresnel sky reflection, layered scrolling wave
   normals (four analytic swells for richer ripples), sun glitter highlights and the vanilla `water_still` texture on
   the surface. `Animated water surfacing` in Graphics & HUD toggles the wave motion.
-- **Clouds:** fast procedural clouds (a single rotated 5-octave gradient-noise lookup per sky pixel) are on by
-  default; the `Clouds` checkbox hides them. **Realistic volumetric clouds** is an optional toggle, **off by
-  default**: it ray-marches a 96-block cumulus slab in 34 steps against a tileable 64³ Perlin-Worley 3D noise
-  volume that is precomputed once (lazily, only when first enabled). A 2.5D height field gives the clouds flat bases
-  and billowing towers with fractal edge erosion from a second higher-frequency lookup; each march step takes two
-  density probes toward the sun (local puffs + large-scale body shadow) for self-shadowing with a multiple-scattering
-  term, bright sunlit tops, cool dark bases, silver lining toward the sun, sunset tinting, distance aerial
-  perspective and early ray termination. When the toggle is off the shader takes the fast path and the 3D texture is
-  never generated.
+- **Clouds:** fast clouds are Minecraft-style cell clouds, on by default (`Clouds` hides them): the cloud layer uses the
+  real `textures/environment/clouds.png` 256×256 cell grid (each texel is one 12×12-block cloud cell, 4 blocks thick
+  between Y 192 and 196) and walks it with a 2D DDA in the sky pass, so clouds are crisp voxel slabs in the vanilla
+  shape. Faces use vanilla's flat shading (top 1.0, X sides 0.9, Z sides 0.8, bottom 0.7, alpha 0.8), the layer drifts
+  west at 0.6 blocks/s, and colours follow the time of day with warm dawn/dusk faces and distance haze into the sky.
+  **Realistic volumetric clouds** is an optional toggle, **off by default**: it ray-marches an 80-block cumulus deck
+  (Y 192–272) in 64 steps (36 on integrated GPUs) against a tileable 96³ Perlin-Worley 3D noise volume that is
+  generated in parallel the first time it is enabled (~150 ms, lazily). Large-scale weather noise groups clouds into
+  banks with clear sky between them; a 2.5D height field gives flat bases and rising towers with cauliflower edge
+  erosion from a second, higher-frequency lookup; each march step takes three density probes toward the sun (local
+  puffs, medium, large-scale body shadow) into a Beer-Lambert + multi-scattering model with bright sunlit tops, cool
+  shaded bases, forward-scattering silver lining, warm dawn/dusk glow, distance aerial perspective and early ray
+  termination. Fixed mid-step sampling keeps the result free of per-pixel ray-jitter grain. When the toggle is off the
+  shader takes the fast path and the 3D volume is never generated.
 - **Advanced lighting (optional, off by default):** a separate HDR lighting path selected in Graphics & HUD:
   **2048² `Depth32Float` sun shadow map** rendered each frame from the sun's point of view in a depth-only pass
   (alpha-tested cutout foliage casts shadows; only chunks near the view position are drawn; disabled at night), sampled
   with 3×3 percentage-closer filtering in the block, cutout, water, player and entity shaders with a soft border fade.
-  Sunlight dominates open surfaces while a dim hemisphere sky/ground fill keeps cast shadows clearly readable; golden
+  Cross-quad plants (grass, flowers, saplings, crops) are shaded as foliage lit from above so their intersecting
+  sprites shade evenly instead of one plane going black, and they skip the shadow-map lookup (no self-shadow stripes),
+  while still casting crisp shadows onto the ground. Sunlight dominates open surfaces while a dim hemisphere sky/ground
+  fill keeps cast shadows clearly readable; golden
   hour adds a warm twilight fill, warm block light follows a physically-inspired curve for torches/glowstone/lava,
   sun diffuse is soft-wrapped, and the HUD shows HDR emissive blocks, a layered HDR sun disc + halo with sunset azimuth
   glow and a pale moon/starfield, sun-tinted fog/aerial perspective, a richer animated water shader (deep blue-green
@@ -371,10 +383,10 @@ RustCraft's optimizer is not a wrapper around another launcher — every feature
 | **Time-sliced GPU uploads** | Finished meshes go through an upload queue with a budget of 5 uploads/frame (2/frame when the frame budget is already strained). |
 | **Dynamic resolution scaling** | Engine-native render-scale adjustment (0.50×–1.00×) targeting a configurable FPS goal, followed by a contrast-adaptive sharpening blit. HUD stays native. |
 | **Adaptive render distance** | In Performance mode, sustained frame overruns trim the visible chunk radius (with recovery hysteresis) without touching the server. |
-| **Cloud modes** | Fast clouds cost one rotated gradient-noise lookup per sky pixel (5 octaves, or 4 on integrated GPUs; a single shader branch skips them entirely when clouds are off); Realistic Clouds lazily builds a 64³ Perlin-Worley noise volume once, marches 34 steps through the cloud slab with two-probe self-shadowing, early termination and can be disabled for zero cost. |
+| **Cloud modes** | Fast clouds sample the vanilla `clouds.png` cell grid with a DDA (3–5 steps through the 4-block slab for typical sky pixels; at most 28 on integrated GPUs; a single shader branch skips them entirely when clouds are off). Realistic Clouds lazily builds a 96³ Perlin-Worley volume once, marches 64 steps (36 on integrated GPUs) through the cumulus deck with three-probe lighting and early termination, and costs nothing when disabled. |
 | **Optional HDR pipeline** | The default scene target is 8-bit sRGB (`Rgba8UnormSrgb`), so the default blit only reads 4 bytes/pixel and the optional bloom/shadow passes are never encoded. Advanced Lighting switches the target to linear `Rgba16Float` and adds a depth-only sun shadow pass (2048², or 1024² on integrated GPUs; nearby chunks only, disabled below ~2° sun elevation), quarter-resolution bloom (two blur iterations, one on integrated GPUs) and a tonemap/grade in the blit. Both optional features default to off. |
 | **Optimizer modes** | Quality, Balanced and Performance presets on the main menu and in-game. |
-| **Live telemetry** | FPS, average/p99 frame time, mesh timings, per-frame visible/culled chunks, draw calls, triangle split (opaque/cutout/water/players), GPU mesh memory and an optimizer action log. |
+| **Live telemetry** | Responsive FPS (last ~0.35 s window, so the HUD reading reacts right away; the debug overlay also shows the long-window average), average/p99 frame time, mesh timings, per-frame visible/culled chunks, draw calls, triangle split (opaque/cutout/water/players), GPU mesh memory and an optimizer action log. |
 
 Measured locally while developing (RTX 3060, Ryzen 5 5600, Windows 11, 1280×800 window, render distance 10, vanilla
 1.21.1 server): ~180 FPS average, ~5.6 ms frame time, 300+ stored chunks, 100–130 visible chunks per frame, 6–8
@@ -551,14 +563,14 @@ src/
     mesher.rs          background mesh worker pool (topology-aware core pinning)
   render/
     mod.rs             shared render bridge, settings, feedback, sky/time-of-day palette
-    renderer.rs        HDR offscreen scene target, 2048² sun shadow map + depth pass, bloom chain, pipelines, skins/armor/overlay layers, mobs, dropped/held items, hand, GPU chunk cache, 3D cloud noise, atlas hot-swap, blit
+    renderer.rs        HDR offscreen scene target, 2048² sun shadow map + depth pass, bloom chain, pipelines, skins/armor/overlay layers, mobs, dropped/held items, hand, GPU chunk cache, 96³ cloud noise volume (parallel build), vanilla cloud-cell grid, atlas hot-swap, blit
     player.rs          first-person arm, player mesh builder (skin UVs, slim/wide arms, armor layers), mob mesh/armor wiring, held item cubes
     vmodel.rs          packed vanilla entity model data (vanilla_models.bin) + ModelPart-compatible transform hierarchy renderer + baby transforms
     poses.rs           per-mob pose/animation rules ported from vanilla setAngles/animateModel, keyframe state wiring, variant layer selection, AnimalModel baby specs
     vanim.rs           vanilla keyframe animation data (vanilla_anims.bin) + AnimationHelper-compatible evaluator (linear/Catmull-Rom cubic)
     entities.rs        dropped/held item meshes, mob definition table (101 vanilla layers, textures, scales, armor prefixes), armor ids
     particles.rs       procedural particle sprites + block-fragment billboards
-    shader.wgsl        sky (fast Perlin clouds + optional Perlin-Worley volumetric ray-march), HDR sun/moon, PCF sun-shadow lookup, block shading (default + advanced HDR path), cutout/item atlas, water (waves/Fresnel/shadows), player shader
+    shader.wgsl        sky (vanilla cell clouds via clouds.png DDA + optional Perlin-Worley volumetric ray-march), HDR sun/moon, PCF sun-shadow lookup, block shading (default + advanced HDR path; foliage/plant canopy lighting), cutout/item atlas, water (waves/Fresnel/shadows), player shader
     shadow.wgsl        sun shadow map depth-only pass (opaque + alpha-tested cutout chunks)
     text.wgsl          in-world sign text glyph quads sampled from the vanilla ascii.png font sheet
     blit.wgsl          fullscreen sharpen/upscale blit, bloom composite, filmic shoulder tonemap + grade
@@ -685,16 +697,19 @@ cartography, smithing, stonecutter, loom, villager trading, beacon, lectern, hor
   base block. Sign text renders the vanilla `ascii.png` font (no unicode/HD font glyphs); lines wider than the sign's
   90 px text area are condensed horizontally instead of wrapping like vanilla, and the editor does not expose the
   dye/glow-ink changes (those are applied by the server when you use dye/glow ink on a sign).
-- **Rendering options & approximations:** Fast clouds are a 2D plane of rotated gradient noise; Realistic Clouds
-  (off by default) ray-march a 96-block cumulus slab in 34 steps against a 64³ Perlin-Worley noise volume (generated
-  on first use) with two density probes toward the sun for self-shadowing, a multiple-scattering approximation and
-  early termination rather than true multiple scattering or temporal accumulation, so very close clouds look soft
-  and the 3D noise sees some interpolation detail limits. Advanced Lighting (off by default) is a
+- **Rendering options & approximations:** Fast clouds reproduce vanilla's 12×12×4-block cell layer from
+  `clouds.png` by stepping the occupancy grid in the sky shader (a DDA through the 4-block slab) instead of uploading
+  vanilla's box mesh; they ignore terrain/mob shadows. Realistic Clouds (off by default) ray-march an 80-block cumulus
+  deck in 64 steps (36 on integrated GPUs) against a 96³ Perlin-Worley noise volume (built in parallel on first use)
+  with three density probes toward the sun, a multi-scattering approximation, fixed-step sampling and early
+  termination rather than true multiple scattering or temporal accumulation, so very close clouds look soft and the
+  3D noise still shows some interpolation limits. Advanced Lighting (off by default) is a
   shader/vertex-lighting pipeline, not a ray tracer: block light colours are fixed warm/cool curves derived from
   the two light nibbles (no per-source RGB light propagation); sun shadows come from a single 2048² orthographic
   depth map covering roughly ±96 blocks around the view position (3×3 PCF, border fade, shadows disabled below
   ~2° sun elevation and beyond the map radius), so distant terrain receives no shadows; shadow casting covers opaque
-  and alpha-tested cutout chunk geometry (not mobs, players or water); bloom is a screen-space quarter-resolution
+  and alpha-tested cutout chunk geometry (not mobs, players or water), and cross-quad plants are lit from above
+  without receiving shadow-map shadows; bloom is a screen-space quarter-resolution
   Gaussian chain, and tonemapping/grading happen in the blit pass. Water shading uses analytic scrolling wave normals
   and a procedural Fresnel sky reflection rather than world-space screen-space reflections or vanilla's exact fluid
   mesh animation.

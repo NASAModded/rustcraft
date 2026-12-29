@@ -68,11 +68,14 @@ motion, vanilla HeldItemRenderer first-person hand & held items (arm model, equi
 view bobbing), sprinting (state machine, FOV boost, dust particles, server sync), offhand swap/use
 and item dropping (Q / Ctrl+Q), client-side sky+block light engine for block edits (relight +
 remesh on break/place), locally simulated dropped-item physics, continuous mining swing,
-deep blue-green water with wave normals, Fresnel reflection and sun glitter, optional
-Realistic Volumetric Clouds (off by default; Perlin-Worley 3D noise ray-march, lazily built),
-optional Advanced Lighting (off by default; 2048² PCF sun shadow map, HDR target,
-hemisphere/warm colored light, twilight fill, HDR sun/moon sky, sun-tinted fog, emissive
-bloom, filmic tonemap + grade) in Graphics & HUD,
+deep blue-green water with wave normals, Fresnel reflection and sun glitter, Minecraft-style
+fast clouds (vanilla clouds.png 12x12x4-block cell grid with flat face shading, drift and
+distance haze), optional Realistic Volumetric Clouds (off by default; 96^3 Perlin-Worley
+noise ray-march with weather banks, three-probe multi-scattering sunlight, silver lining and
+sunset glow; lazily built in parallel), optional Advanced Lighting (off by default; 2048^2
+PCF sun shadow map, HDR target, hemisphere/warm colored light, twilight fill, HDR sun/moon
+sky, sun-tinted fog, emissive bloom, filmic tonemap + grade; plant and flower sprites use
+even canopy lighting and never self-shadow) in Graphics & HUD,
 full armor-stand poses, vanilla armor layer
 models with native armor textures, main- and off-hand items, hurt flash and death tilt,
 minecarts, boats, falling blocks, TNT, dropped items and projectiles, particles, third-person
@@ -90,6 +93,8 @@ Settings: click Settings (top-right of the main menu) or press Esc in-game. Tabs
 Graphics & HUD, Account (change your username - limited to 16 characters - and see Microsoft
 account status), Controls (rebind keyboard controls) and About. Click a key button on the
 Controls tab, then press the new key; if the key is already in use the two actions swap keys.
+The HUD FPS pill reacts right away (last ~0.35 s window); the debug overlay also shows the
+long-window average.
 
 Controls (defaults; all keyboard actions are rebindable in Settings > Controls): WASD move,
 Space jump (double-tap for creative flight), Shift sneak/descend, Ctrl or double-tap W sprint,

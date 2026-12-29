@@ -2443,7 +2443,7 @@ fn draw_debug_overlay(ctx: &egui::Context, state: &mut UiState, game: &Game) {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.label(tiny_label("FPS", COL_MUTED));
-                            ui.label(RichText::new(format!("{:.1} ms", game.perf.avg_ms)).size(11.0).color(COL_DIM).monospace());
+                            ui.label(RichText::new(format!("{:.1} ms", game.perf.recent_ms)).size(11.0).color(COL_DIM).monospace());
                         });
                         ui.separator();
                         ui.vertical(|ui| {
@@ -2488,7 +2488,7 @@ fn draw_debug_overlay(ctx: &egui::Context, state: &mut UiState, game: &Game) {
                         };
                         line(ui, format!("Minecraft 1.21.1  -  RustCraft {}", env!("CARGO_PKG_VERSION")), COL_TEXT);
                         line(ui, format!("Protocol 767  -  {}", game.dimension_name()), COL_MUTED);
-                        line(ui, format!("{:.0} fps  avg {:.1} ms  p99 {:.1} ms  worst {:.1} ms", game.perf.fps, game.perf.avg_ms, game.perf.p99_ms, game.perf.worst_ms), COL_LIME);
+                        line(ui, format!("{:.0} fps  avg {:.1} ms ({:.0} fps avg)  p99 {:.1} ms  worst {:.1} ms", game.perf.fps, game.perf.avg_ms, game.perf.avg_fps, game.perf.p99_ms, game.perf.worst_ms), COL_LIME);
                         line(ui, format!("XYZ {:.2} / {:.2} / {:.2}   chunk [{}, {}]", game.player.pos.x, game.player.pos.y, game.player.pos.z, pcx, pcz), COL_TEXT);
                         line(ui, format!("Facing {facing}  yaw {:.1}  pitch {:.1}  {}", game.player.yaw, game.player.pitch, if game.player.flying { "flying" } else if game.player.sprinting { "sprinting" } else if game.player.on_ground { "ground" } else { "air" }), COL_MUTED);
                         line(ui, format!("Chunks  stored {}  visible {}  culled {} (frustum+dist)", fb.total_chunks, fb.visible_chunks, fb.culled_chunks), COL_TEXT);

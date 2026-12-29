@@ -149,7 +149,13 @@ pub struct FrameSample {
 pub struct PerfTracker {
     pub history: VecDeque<f32>, // frame times in ms, newest at back
     pub max_len: usize,
+    /// Responsive FPS reading: frame rate over the last ~0.35 s, so the HUD counter reacts
+    /// immediately to changes instead of lagging behind the long averaging window.
     pub fps: f32,
+    /// Long-window average frame rate (used for diagnostics; adaptive logic uses `avg_ms`).
+    pub avg_fps: f32,
+    /// Average frame time over the same short window as `fps` (for the HUD pill).
+    pub recent_ms: f32,
     pub avg_ms: f32,
     pub p99_ms: f32,
     pub worst_ms: f32,
@@ -178,6 +184,8 @@ impl PerfTracker {
             history: VecDeque::with_capacity(240),
             max_len: 240,
             fps: 0.0,
+            avg_fps: 0.0,
+            recent_ms: 16.67,
             avg_ms: 16.67,
             p99_ms: 16.67,
             worst_ms: 16.67,
@@ -240,7 +248,22 @@ impl PerfTracker {
         let n = self.history.len();
         if n > 0 {
             self.avg_ms = (self.sum_ms / n as f64) as f32;
-            self.fps = 1000.0 / self.avg_ms.max(0.001);
+            self.avg_fps = 1000.0 / self.avg_ms.max(0.001);
+            // Responsive FPS: accumulate newest frames until the window spans ~0.35 s, so a
+            // sudden slowdown speeds up the counter within a few frames instead of a full
+            // 240-frame (multi-second) average.
+            const FPS_WINDOW_MS: f32 = 350.0;
+            let mut win_ms = 0.0f32;
+            let mut win_frames = 0u32;
+            for &dt_old in self.history.iter().rev() {
+                win_ms += dt_old;
+                win_frames += 1;
+                if win_ms >= FPS_WINDOW_MS {
+                    break;
+                }
+            }
+            self.recent_ms = win_ms / win_frames.max(1) as f32;
+            self.fps = if win_ms > 0.0 { win_frames as f32 * 1000.0 / win_ms } else { 0.0 };
             self.sorted.clear();
             self.sorted.extend(self.history.iter().copied());
             self.sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -364,5 +387,35 @@ mod tests {
         s.sanitize();
         assert_eq!(s.username, "averyveryverylon");
         assert_eq!(s.username.chars().count(), 16);
+    }
+
+    #[test]
+    fn fps_reading_is_responsive_while_long_average_stays_smooth() {
+        let mut s = Settings::default();
+        s.dynamic_resolution = false;
+        s.adaptive_render_distance = false;
+        let mut t = PerfTracker::new(&s);
+        // Two seconds at 60 fps.
+        for _ in 0..120 {
+            t.on_frame(1000.0 / 60.0, &mut s, true);
+        }
+        assert!((t.fps - 60.0).abs() < 1.0, "steady fps {}", t.fps);
+        assert!((t.avg_fps - 60.0).abs() < 1.0, "steady avg fps {}", t.avg_fps);
+        // Drop to 20 fps for 0.6 s: the HUD reading must already be ~20 fps while the
+        // long-window average is still catching up (it behaves like an average, not a speedometer).
+        for _ in 0..12 {
+            t.on_frame(50.0, &mut s, true);
+        }
+        assert!((t.fps - 20.0).abs() < 3.0, "fps should react right away, got {}", t.fps);
+        assert!(t.avg_fps > 35.0, "long average should still lag, got {}", t.avg_fps);
+        assert!((t.recent_ms - 50.0).abs() < 6.0, "recent ms {}", t.recent_ms);
+        // A single slow frame moves the reading noticeably right away.
+        let mut t2 = PerfTracker::new(&s);
+        for _ in 0..120 {
+            t2.on_frame(1000.0 / 60.0, &mut s, true);
+        }
+        let before = t2.fps;
+        t2.on_frame(150.0, &mut s, true);
+        assert!(t2.fps < before * 0.8, "one long frame should register immediately: {} -> {}", before, t2.fps);
     }
 }

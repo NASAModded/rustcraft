@@ -36,6 +36,9 @@ struct Globals {
 // Sun shadow map (rendered only with Advanced Lighting; 1.0 when disabled).
 @group(0) @binding(6) var shadow_map: texture_depth_2d;
 @group(0) @binding(7) var shadow_sampler: sampler_comparison;
+// Occupancy grid of vanilla cloud cells (textures/environment/clouds.png, 256x256, R8):
+// each texel is a 12x12-block cloud cell for the fast cloud layer.
+@group(0) @binding(8) var cloud_cells: texture_2d<f32>;
 
 // ---------------------------------------------------------------------------
 // Sky
@@ -102,10 +105,6 @@ fn hash31(p: vec3<f32>) -> f32 {
   return fract(sin(dot(p, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453123);
 }
 
-fn interleaved_gradient_noise(pos: vec2<f32>) -> f32 {
-  return fract(52.9829189 * fract(dot(pos, vec2<f32>(0.06711056, 0.00583715))));
-}
-
 // Percentage-closer filtered sun shadow lookup (3x3 taps with bilinear comparison = soft
 // edges). Returns 1.0 in sunlight and 0.0 in full shadow; always 1.0 when shadows are off.
 fn sun_shadow(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
@@ -133,102 +132,266 @@ fn sun_shadow(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
   return mix(1.0, sum / 9.0, fade);
 }
 
-// Evaluates one 3D cloud noise lookup and shapes it into a vertical cloud density.
-// Sampling the precomputed volume is far cheaper than stacking procedural 3D octaves
-// per ray-march step.
-fn cloud_density(p: vec3<f32>, h: f32, cover: f32) -> f32 {
-  let wind = vec2<f32>(g.cam_pos.w * 0.0100, g.cam_pos.w * 0.0038);
-  let uv = vec3<f32>(p.x * 0.0034 + wind.x, p.y * 0.0068, p.z * 0.0034 + wind.y);
-  let n = textureSampleLevel(cloud_noise, cloud_noise_sampler, uv, 0.0);
-  // Cumulus height field: the coverage mask selects cloud columns at the flat base and
-  // only the densest cores keep rising, giving a flat base and billowing towers.
-  let thresh = 0.92 - cover * 0.78;
-  var d = (n.r - thresh) * 2.1 - h * 0.58;
-  // Fade in just above the flat cloud base.
-  d = d * smoothstep(0.0, 0.05, h);
-  // Second, higher-frequency lookup only near the cloud boundary carves crisp fractal
-  // puffs into the silhouette and thins the interior.
-  if (d > -0.30) {
-    let uv2 = uv * vec3<f32>(2.85, 2.55, 2.85) + vec3<f32>(0.37, 0.19, 0.63);
-    let dn = textureSampleLevel(cloud_noise, cloud_noise_sampler, uv2, 0.0);
-    let detail = dn.g * 0.46 + dn.b * 0.54;
-    d = d - (1.0 - detail) * 0.55 * clamp(d * 4.0 + 0.45, 0.0, 1.0);
-  }
-  return smoothstep(0.02, 0.20, d);
+// ---------------------------------------------------------------------------
+// Volumetric ("realistic") clouds: a ray-marched cumulus deck against the
+// precomputed Perlin-Worley volume. Large-scale weather noise groups clouds
+// into banks with clearings; a billowed height field gives flat bases and
+// towering tops whose height grows with local cloud mass; higher-frequency
+// octaves + cellular erosion carve cauliflower edges. Lighting uses three sun
+// probes (local puffs, medium, large-scale body shadow) through a Beer-Lambert
+// + multi-scattering model with forward-scattering silver lining, height-based
+// ambient fill, sunset tinting and aerial perspective.
+// ---------------------------------------------------------------------------
+const HD_CLOUD_BASE: f32 = 192.0;
+const HD_CLOUD_TOP: f32 = 272.0;
+const HD_CLOUD_MAX_DIST: f32 = 540.0;
+
+fn hd_cloud_height(p: vec3<f32>) -> f32 {
+  return clamp((p.y - HD_CLOUD_BASE) / (HD_CLOUD_TOP - HD_CLOUD_BASE), 0.0, 1.0);
 }
 
-// Optional high-quality clouds: a ray-march through a 96-block cumulus slab using the
-// precomputed Perlin-Worley 3D noise volume, with two-sample sun optical depth,
-// multiple-scattering approximation, silver lining and early termination.
-fn render_hd_clouds(dir: vec3<f32>, frag: vec2<f32>, sky_col: vec3<f32>) -> vec3<f32> {
+fn hd_cloud_density(p: vec3<f32>, cover: f32) -> f32 {
+  if (p.y <= HD_CLOUD_BASE || p.y >= HD_CLOUD_TOP) {
+    return 0.0;
+  }
+  let h = hd_cloud_height(p);
+  let wind = vec2<f32>(g.cam_pos.w * 0.0055, g.cam_pos.w * 0.0018);
+  let uv = vec3<f32>(p.x * 0.0022 + wind.x, p.y * 0.0042, p.z * 0.0022 + wind.y);
+  let n = textureSampleLevel(cloud_noise, cloud_noise_sampler, uv, 0.0);
+  // Rotated, ~5x finer octave: adds billowing sub-puffs and crisp erosion at the edges.
+  let rp = vec2<f32>(p.x * 0.72 - p.z * 0.69, p.x * 0.69 + p.z * 0.72);
+  let uv2 = vec3<f32>(rp.x * 0.0105 + wind.x * 4.8, p.y * 0.0125, rp.y * 0.0105 + wind.y * 4.8) + vec3<f32>(0.31, 0.17, 0.73);
+  let dn = textureSampleLevel(cloud_noise, cloud_noise_sampler, uv2, 0.0);
+  let thresh = mix(0.74, 0.16, cover);
+  let mass = (n.r - thresh) * 1.35 + (dn.r - 0.54) * 0.28;
+  // Flat-ish base fading in over the first few blocks, then rising towers whose tops grow
+  // with the local cloud mass (dense cores reach ~70 blocks high, wisps stay low).
+  let base = smoothstep(0.0, 0.045, h);
+  var d = mass * 2.55 - h * 0.80 - h * h * 1.70;
+  // Erode the boundary with independent cellular detail for crisp, billowing edges.
+  let edge = clamp(d * 3.2 + 0.32, 0.0, 1.0);
+  d -= (1.0 - dn.g) * 0.62 * edge;
+  d *= base;
+  // Wispy interior variation so dense cores are not a flat density.
+  d += (dn.b - 0.5) * 0.10 * clamp(d * 4.0, 0.0, 1.0);
+  return smoothstep(0.0, 0.15, d);
+}
+
+fn render_hd_clouds(dir: vec3<f32>, sky_col: vec3<f32>) -> vec3<f32> {
   let ro = g.cam_pos.xyz;
-  let base_y = 184.0;
-  let top_y = 280.0;
-  let cover = clamp(g.sky_zenith.w, 0.05, 0.95);
   var tmin = 0.0;
   var tmax = 0.0;
   if (abs(dir.y) < 0.0005) {
-    if (ro.y < base_y - 1.0 || ro.y > top_y + 1.0) {
+    if (ro.y < HD_CLOUD_BASE - 1.0 || ro.y > HD_CLOUD_TOP + 1.0) {
       return sky_col;
     }
     tmin = 0.0;
-    tmax = 380.0;
+    tmax = HD_CLOUD_MAX_DIST;
   } else {
-    let ta = (base_y - ro.y) / dir.y;
-    let tb = (top_y - ro.y) / dir.y;
+    let ta = (HD_CLOUD_BASE - ro.y) / dir.y;
+    let tb = (HD_CLOUD_TOP - ro.y) / dir.y;
     tmin = max(min(ta, tb), 0.0);
-    tmax = min(max(ta, tb), 480.0);
+    tmax = min(max(ta, tb), HD_CLOUD_MAX_DIST);
   }
   if (tmax <= tmin) {
     return sky_col;
   }
-  let steps: i32 = 34;
+  // Weather field at the cloud deck entry: varies coverage on a ~1 km scale so clouds form
+  // banks with clear sky between them instead of evenly scattered puffs (also hides tiling).
+  let entry = ro + dir * tmin;
+  let weather = fbm_clouds(entry.xz * 0.0011 + vec2<f32>(g.cam_pos.w * 0.00275, g.cam_pos.w * 0.0009));
+  let cover = clamp(g.sky_zenith.w + (smoothstep(0.15, 0.85, weather) - 0.5) * 0.62, 0.04, 0.96);
+  let steps: i32 = select(36, 64, g.shadow_params.w > 0.5);
   let dt = (tmax - tmin) / f32(steps);
-  let jitter = interleaved_gradient_noise(frag);
-  var t = tmin + dt * (0.25 + 0.50 * jitter);
+  // Fixed mid-step sampling: the soft density profile and 64 steps hide slicing without the
+  // structured screen-door grain that per-pixel ray jitter leaves on detailed cloud edges.
+  var t = tmin + dt * 0.5;
   var trans = 1.0;
   var acc = vec3<f32>(0.0);
   let sun = g.sun_dir.xyz;
   let day = g.sun_dir.w;
   let sun_col = g.sun_color.rgb;
-  // Ambient sky fill: bright above, cool/dark under the cloud base.
-  let amb_top = g.ambient.rgb * 0.52 + g.sky_zenith.rgb * 0.30;
-  let amb_bottom = g.ambient.rgb * 0.20 + g.sky_zenith.rgb * 0.10 + vec3<f32>(0.008, 0.012, 0.024);
-  let haze_col = g.fog_color.rgb * 0.88 + sun_col * 0.20;
-  let sun_fwd = pow(max(dot(dir, sun), 0.0), 6.0);
-  let day_direct = 0.08 + 0.92 * day;
+  let cos_sun = dot(dir, sun);
+  let sun_fwd = pow(max(cos_sun, 0.0), 5.0);
+  let sun_tight = pow(max(cos_sun, 0.0), 28.0);
+  let day_direct = 0.10 + 0.90 * day;
+  // Dawn/dusk: low-angle sunlight gets a warm orange tint so cloud rims and undersides glow
+  // while the upper/far sides stay dusky (vanishes at night and at high sun).
+  let twilight = 1.0 - smoothstep(0.0, 0.42, abs(sun.y));
+  let dusk = twilight * smoothstep(-0.30, -0.05, sun.y) * (1.0 - smoothstep(0.08, 0.30, sun.y));
+  let dusk_col = vec3<f32>(1.0, 0.40, 0.15) * dusk;
+  // Ambient sky fill: bright cool light above, dim blue shadow under the cloud base.
+  let amb_top = g.ambient.rgb * 0.70 + g.sky_zenith.rgb * 0.26 + vec3<f32>(0.030, 0.032, 0.038) + dusk_col * 0.14;
+  let amb_bot = g.ambient.rgb * 0.22 + g.sky_zenith.rgb * 0.14 + vec3<f32>(0.014, 0.019, 0.030) + dusk_col * 0.26;
+  let haze_base = mix(sky_col, g.fog_color.rgb, 0.32);
   for (var i: i32 = 0; i < steps; i = i + 1) {
     let p = ro + dir * t;
-    let h = clamp((p.y - base_y) / (top_y - base_y), 0.0, 1.0);
-    let dens = cloud_density(p, h, cover);
-    if (dens > 0.015) {
-      // Two-sample optical depth toward the sun: local puffs + large-scale body shadow.
-      let p1 = p + sun * 18.0;
-      let h1 = clamp((p1.y - base_y) / (top_y - base_y), 0.0, 1.0);
-      let p2 = p + sun * 60.0;
-      let h2 = clamp((p2.y - base_y) / (top_y - base_y), 0.0, 1.0);
-      let od = cloud_density(p1, h1, cover) * 1.00 + cloud_density(p2, h2, cover) * 0.72;
-      let direct_tr = exp(-od * 4.8);
-      // Cheap multiple-scattering lobe keeps dense cores luminous instead of black.
-      let ms = exp(-od * 1.20) * 0.17 + exp(-od * 0.35) * 0.06;
-      let hlight = 0.56 + 0.44 * smoothstep(0.06, 0.70, h);
-      let amb = mix(amb_bottom, amb_top, smoothstep(0.05, 0.85, h)) * (0.22 + 0.78 * (1.0 - dens * 0.85));
-      var c = amb + sun_col * (direct_tr + ms) * hlight * 2.05 * day_direct;
-      // Silver lining when looking toward the sun through thinner cloud.
-      c = c + sun_col * sun_fwd * (1.0 - dens * 0.75) * (0.35 + 0.65 * direct_tr) * 0.80 * day_direct;
-      // Aerial perspective with distance.
-      c = mix(c, haze_col, clamp(t / 560.0, 0.0, 1.0) * 0.55);
-      let sigma = dens * dt * 0.052;
+    let dens = hd_cloud_density(p, cover);
+    if (dens > 0.012) {
+      // Three sun probes at growing distance: local puffs + medium + large-scale body shadow.
+      let d1 = hd_cloud_density(p + sun * 10.0, cover);
+      let d2 = hd_cloud_density(p + sun * 28.0, cover);
+      let d3 = hd_cloud_density(p + sun * 64.0, cover);
+      let od = d1 * 0.60 + d2 * 1.25 + d3 * 1.90;
+      let beer = exp(-od * 1.35);
+      // Multi-scattering octaves keep thick cores softly lit instead of black.
+      let ms = exp(-od * 0.95) * 0.42 + exp(-od * 0.36) * 0.27 + exp(-od * 0.13) * 0.16;
+      let h = hd_cloud_height(p);
+      let h_up = smoothstep(0.04, 0.78, h);
+      let amb = mix(amb_bot, amb_top, h_up) * (0.42 + 0.58 * exp(-od * 0.55));
+      var c = amb;
+      c = c + sun_col * day_direct * (beer * (0.55 + 0.95 * sun_fwd) + ms * (0.55 + 0.45 * h_up)) * 1.05;
+      // Forward-scattering silver lining / sun glow on thin rims.
+      c = c + sun_col * day_direct * (sun_fwd * 0.35 + sun_tight * 0.55) * (1.0 - dens * 0.55) * (0.30 + 0.70 * beer);
+      c = c + dusk_col * (sun_fwd * 0.55 + 0.20) * (0.55 + 0.45 * (1.0 - h_up)) * (0.45 + 0.55 * beer);
+      // Aerial perspective: distant clouds melt into the sky/haze colour.
+      let haze_t = clamp(1.0 - exp(-max(t - 130.0, 0.0) * 0.0027), 0.0, 0.84);
+      let haze = haze_base + sun_col * sun_fwd * 0.10 * day + dusk_col * 0.10;
+      c = mix(c, haze, haze_t);
+      let sigma = dens * dt * 0.070;
       let a = 1.0 - exp(-sigma);
       acc = acc + trans * a * c;
       trans = trans * (1.0 - a);
-      if (trans < 0.025) {
+      if (trans < 0.02) {
         break;
       }
     }
     t = t + dt;
   }
-  return sky_col * trans + acc;
+  return acc + sky_col * trans;
+}
+
+// ---------------------------------------------------------------------------
+// Fast clouds: vanilla-style 12x12x4-block cloud cells driven by the real
+// textures/environment/clouds.png occupancy grid, marched with a 2D DDA
+// through the cloud slab. Faces use vanilla's flat shading factors (top 1.0,
+// X sides 0.9, Z sides 0.8, bottom 0.7) with vanilla's 0.8 alpha, tinted by
+// time of day and blended into the sky with distance haze.
+// ---------------------------------------------------------------------------
+const CLOUD_BASE_Y: f32 = 192.0;
+const CLOUD_TOP_Y: f32 = 196.0;
+const CLOUD_CELL: f32 = 12.0;
+const CLOUD_GRID_MASK: i32 = 255;
+const CLOUD_FAR: f32 = 560.0;
+
+fn cloud_cell_occupied(ix: i32, iz: i32) -> bool {
+  let x = ix & CLOUD_GRID_MASK;
+  let z = iz & CLOUD_GRID_MASK;
+  return textureLoad(cloud_cells, vec2<i32>(x, z), 0).r > 0.5;
+}
+
+fn render_simple_clouds(dir: vec3<f32>, sky_col: vec3<f32>) -> vec3<f32> {
+  let ro = g.cam_pos.xyz;
+  let inside_slab = ro.y > CLOUD_BASE_Y && ro.y < CLOUD_TOP_Y;
+  var t0: f32;
+  var t1: f32;
+  if (abs(dir.y) < 1e-4) {
+    if (!inside_slab) {
+      return sky_col;
+    }
+    t0 = 0.0;
+    t1 = CLOUD_FAR;
+  } else {
+    let ta = (CLOUD_BASE_Y - ro.y) / dir.y;
+    let tb = (CLOUD_TOP_Y - ro.y) / dir.y;
+    t0 = max(min(ta, tb), 0.0);
+    t1 = min(max(ta, tb), CLOUD_FAR);
+  }
+  if (t1 <= t0) {
+    return sky_col;
+  }
+  // Vanilla drift: the grid slides west at 0.6 blocks/s; Z has a fixed 0.33-cell phase.
+  let drift = g.cam_pos.w * 0.6;
+  let p0 = ro + dir * t0;
+  let u = (p0.x + drift) / CLOUD_CELL;
+  let v = p0.z / CLOUD_CELL + 0.33;
+  var ix = i32(floor(u));
+  var iz = i32(floor(v));
+  let has_x = abs(dir.x) > 1e-5;
+  let has_z = abs(dir.z) > 1e-5;
+  let step_x: i32 = select(-1, 1, dir.x > 0.0);
+  let step_z: i32 = select(-1, 1, dir.z > 0.0);
+  let dt_x = select(1e9, CLOUD_CELL / max(abs(dir.x), 1e-5), has_x);
+  let dt_z = select(1e9, CLOUD_CELL / max(abs(dir.z), 1e-5), has_z);
+  var next_x = 1e9;
+  var next_z = 1e9;
+  if (has_x) {
+    let bx = select(f32(ix), f32(ix + 1), dir.x > 0.0);
+    next_x = t0 + (bx - u) * CLOUD_CELL / dir.x;
+  }
+  if (has_z) {
+    let bz = select(f32(iz), f32(iz + 1), dir.z > 0.0);
+    next_z = t0 + (bz - v) * CLOUD_CELL / dir.z;
+  }
+  let max_steps: i32 = select(28, 44, g.shadow_params.w > 0.5);
+  var t_cur = t0;
+  var entry = 0; // 0 = slab face, 1 = X side, 2 = Z side
+  var first = true;
+  var hit_t = -1.0;
+  var hit_shade = 0.7;
+  for (var i: i32 = 0; i < max_steps; i = i + 1) {
+    if (!(first && inside_slab) && cloud_cell_occupied(ix, iz)) {
+      hit_t = t_cur;
+      if (entry == 0) {
+        hit_shade = select(1.0, 0.7, ro.y < CLOUD_BASE_Y);
+      } else if (entry == 1) {
+        hit_shade = 0.9;
+      } else {
+        hit_shade = 0.8;
+      }
+      break;
+    }
+    first = false;
+    if (next_x < next_z) {
+      t_cur = next_x;
+      if (t_cur > t1) {
+        break;
+      }
+      next_x = next_x + dt_x;
+      ix = ix + step_x;
+      entry = 1;
+    } else {
+      t_cur = next_z;
+      if (t_cur > t1) {
+        break;
+      }
+      next_z = next_z + dt_z;
+      iz = iz + step_z;
+      entry = 2;
+    }
+  }
+  if (hit_t < 0.0) {
+    return sky_col;
+  }
+  let day = g.sun_dir.w;
+  let sun = g.sun_dir.xyz;
+  let sun_lit = smoothstep(-0.18, 0.45, sun.y);
+  let cloud_white = mix(g.sky_horizon.rgb * 0.35, vec3<f32>(0.95, 0.96, 0.98), 0.88) * (0.82 + 0.18 * sun_lit) + g.sun_color.rgb * 0.06;
+  let night_col = g.sky_zenith.rgb * 0.55 + g.ambient.rgb * 0.35 + vec3<f32>(0.012, 0.016, 0.028);
+  let base_col = mix(night_col, cloud_white, day);
+  // Dawn/dusk warm tint: low sunlight catches the undersides and sun-facing faces.
+  let twilight = 1.0 - smoothstep(0.0, 0.42, abs(sun.y));
+  let dusk = twilight * smoothstep(-0.30, -0.05, sun.y) * (1.0 - smoothstep(0.08, 0.30, sun.y));
+  let dusk_col = vec3<f32>(1.0, 0.42, 0.17) * dusk;
+  var c = base_col * hit_shade;
+  var fnrm = vec3<f32>(0.0, 0.0, 0.0);
+  if (entry == 0) {
+    fnrm = vec3<f32>(0.0, select(1.0, -1.0, ro.y < CLOUD_BASE_Y), 0.0);
+  } else if (entry == 1) {
+    fnrm = vec3<f32>(-f32(step_x), 0.0, 0.0);
+  } else {
+    fnrm = vec3<f32>(0.0, 0.0, -f32(step_z));
+  }
+  c = c + dusk_col * (0.52 + 0.48 * max(dot(fnrm, sun), 0.0)) * (0.35 + 0.65 * hit_shade);
+  c = c + g.sun_color.rgb * day * 0.10 * max(dot(fnrm, sun), 0.0) * hit_shade;
+  // Distance haze into the sky, then vanilla's 0.8 cloud alpha with horizon/far fade.
+  let haze_mix = clamp((hit_t - 60.0) / 470.0, 0.0, 1.0);
+  let haze = mix(sky_col, g.fog_color.rgb, 0.35);
+  c = mix(c, haze, haze_mix * 0.9);
+  let far_fade = 1.0 - smoothstep(CLOUD_FAR * 0.72, CLOUD_FAR, hit_t);
+  let horizon_fade = smoothstep(0.0, 0.03, abs(dir.y));
+  let alpha = 0.8 * far_fade * horizon_fade;
+  return mix(sky_col, c, alpha);
 }
 
 @fragment
@@ -300,32 +463,12 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     col = col + vec3<f32>(0.85, 0.9, 1.0) * star * stars_vis * twinkle * 0.9;
   }
 
-  // Clouds: fast procedural layer by default, optional volumetric ray-march when enabled.
+  // Clouds: vanilla-style cell clouds by default, optional volumetric ray-march when enabled.
   if (g.sky_params.x > 0.5) {
     if (g.sky_params.y > 0.5) {
-      col = render_hd_clouds(dir, in.clip.xy, col);
-    } else if (dir.y > 0.012) {
-      // Fast cloud plane (single 4-octave fbm lookup per sky pixel).
-      let plane_h = 190.0;
-      let t = (plane_h - g.cam_pos.y) / dir.y;
-      let wp = g.cam_pos.xz + dir.xz * t;
-      let wind = vec2<f32>(g.cam_pos.w * 0.010, g.cam_pos.w * 0.004);
-      let n = fbm_clouds(wp * 0.0120 + wind + vec2<f32>(1.72, 2.31));
-      let cover = g.sky_zenith.w;
-      let threshold = 0.93 - cover * 0.62;
-      let c = smoothstep(threshold, threshold + 0.11, n);
-      let horizon_fade = smoothstep(0.012, 0.09, dir.y);
-      let dist_fade = exp(-max(t - 140.0, 0.0) * 0.0042);
-      let sun_lit = smoothstep(-0.18, 0.45, sun.y);
-      let day = g.sun_dir.w;
-      let lit = smoothstep(threshold, threshold + 0.20, n);
-      // Soft white sunlit tops fading to cool ambient shadow at the base.
-      let cloud_bright = (mix(g.sky_horizon.rgb * 0.72, vec3<f32>(0.93, 0.94, 0.96), 0.74) * (0.78 + 0.22 * sun_lit) + g.sun_color.rgb * 0.08) * (0.18 + 0.82 * day);
-      let cloud_dark = mix(g.ambient.rgb * 0.62, g.sky_horizon.rgb * 0.62, 0.50) * (0.35 + 0.65 * day);
-      var ccol = mix(cloud_dark, cloud_bright, lit);
-      ccol = ccol + g.sun_color.rgb * pow(sd, 9.0) * 0.30 * sun_lit;
-      let alpha = clamp(c * horizon_fade * dist_fade * 0.94, 0.0, 0.97);
-      col = mix(col, ccol, alpha);
+      col = render_hd_clouds(dir, col);
+    } else {
+      col = render_simple_clouds(dir, col);
     }
   }
 
@@ -399,8 +542,12 @@ fn shade_block(in: VOut, albedo: vec3<f32>) -> vec3<f32> {
   let sky_l = f32((in.data >> 24u) & 0xFu) / 15.0;
   let block_l = f32((in.data >> 28u) & 0xFu) / 15.0;
   var n = face_normal(face);
-  // Foliage is treated as semi-translucent canopy: lit from above instead of harsh side shading.
-  if ((flags & 4u) != 0u) {
+  let is_plant = (flags & 2u) != 0u;
+  // Cross-quad plants (grass, flowers, saplings, crops) have no meaningful facing: each block
+  // is two intersecting double-sided sprites, and shading with the canonical face normal makes
+  // one plane brightly sunlit and the other almost black. Treat them like foliage lit from
+  // above so every plane shades identically. Foliage leaves use the same canopy normal.
+  if ((flags & 4u) != 0u || is_plant) {
     n = normalize(vec3<f32>(0.22, 1.0, 0.16));
   }
   let adv = g.sky_params.z > 0.5;
@@ -418,7 +565,9 @@ fn shade_block(in: VOut, albedo: vec3<f32>) -> vec3<f32> {
       up
     );
     let diffuse = clamp((ndl + 0.10) / 1.10, 0.0, 1.0);
-    let sh = sun_shadow(in.world, n);
+    // Plants never self-shadow: the shadow map's coarse texels on thin intersecting sprites
+    // produce striped dark patches, so they stay sunlit and rely on sky/block light instead.
+    let sh = select(sun_shadow(in.world, n), 1.0, is_plant);
     let sun_elev = abs(g.sun_dir.xyz.y);
     let sun_low = 1.0 - smoothstep(0.0, 0.5, sun_elev);
     // Golden-hour fill: at low sun angles, tint and lift the hemisphere light toward the

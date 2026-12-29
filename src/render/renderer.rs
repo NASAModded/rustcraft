@@ -24,7 +24,9 @@ use wgpu::util::DeviceExt;
 const HDR_SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LDR_SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const CLOUD_NOISE_SIZE: usize = 64;
+const CLOUD_NOISE_SIZE: usize = 96;
+/// Vanilla clouds.png is 256x256 cloud cells of 12x12 blocks each.
+const CLOUD_CELL_GRID: usize = 256;
 /// Sun shadow map edge on discrete GPUs.
 const SHADOW_SIZE: u32 = 2048;
 /// Sun shadow map edge on integrated GPUs (4x fewer shadow texels to rasterise and filter).
@@ -410,6 +412,9 @@ pub struct SceneRenderer {
     cloud_noise_view: wgpu::TextureView,
     cloud_noise_tex: Option<wgpu::Texture>,
     cloud_noise_ready: bool,
+    /// 256x256 R8 occupancy grid of vanilla cloud cells (12x12 blocks each) for fast clouds.
+    _cloud_cells_tex: wgpu::Texture,
+    cloud_cells_view: wgpu::TextureView,
     shadow_view: wgpu::TextureView,
     _shadow_tex: wgpu::Texture,
     shadow_sampler: wgpu::Sampler,
@@ -575,6 +580,7 @@ fn make_scene_bind_group(
     item_atlas_view: &wgpu::TextureView,
     cloud_noise_view: &wgpu::TextureView,
     cloud_noise_sampler: &wgpu::Sampler,
+    cloud_cells_view: &wgpu::TextureView,
     shadow_view: &wgpu::TextureView,
     shadow_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
@@ -590,6 +596,7 @@ fn make_scene_bind_group(
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(cloud_noise_sampler) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(shadow_view) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(cloud_cells_view) },
         ],
     })
 }
@@ -693,31 +700,72 @@ fn worley3(x: f32, y: f32, z: f32, period: i64, seed: u64) -> f32 {
     best.sqrt().min(1.0)
 }
 
-/// 64^3 tileable Perlin-Worley cloud noise volume:
-///   R = billowy cumulus base (inverted cellular puffs blended with gradient fbm)
-///   G = fine cellular erosion mask (period 8 Worley)
-///   B = wispy gradient-noise detail (period 8 Perlin fbm)
+/// 96^3 tileable Perlin-Worley cloud noise volume (generated in parallel):
+///   R = billowy cumulus base (multi-octave inverted Worley puffs blended with gradient fbm)
+///   G = independent cellular erosion mask (period 16/32 Worley) that carves crisp edges
+///   B = wispy gradient-noise interior detail (period 8 Perlin fbm)
 fn make_cloud_noise_data() -> Vec<u8> {
     let n = CLOUD_NOISE_SIZE;
     let mut out = vec![0u8; n * n * n * 4];
-    for z in 0..n {
-        for y in 0..n {
-            for x in 0..n {
-                let u = (x as f32 + 0.5) / n as f32;
-                let v = (y as f32 + 0.5) / n as f32;
-                let w = (z as f32 + 0.5) / n as f32;
-                let p = fbm_perlin3(u * 4.0, v * 4.0, w * 4.0, 4, 3, 0x1234_5678);
-                let cell = 1.0 - worley3(u * 4.0, v * 4.0, w * 4.0, 4, 0xDEAD_BEEF);
-                let shape = ((cell * 0.68 + p * 0.32 - 0.5) * 1.45 + 0.5).clamp(0.0, 1.0);
-                let f1 = worley3(u * 8.0, v * 8.0, w * 8.0, 8, 0x0BAD_F00D);
-                let erode = ((1.0 - f1 - 0.22) / 0.72).clamp(0.0, 1.0);
-                let wisp = fbm_perlin3(u * 8.0, v * 8.0, w * 8.0, 8, 2, 0x55AA_33CC);
-                let i = ((z * n + y) * n + x) * 4;
-                out[i] = (shape * 255.0) as u8;
-                out[i + 1] = (erode * 255.0) as u8;
-                out[i + 2] = (wisp * 255.0) as u8;
-                out[i + 3] = 255;
+    let threads = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(1, 16);
+    let rows_per_thread = n.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (ti, chunk) in out.chunks_mut(rows_per_thread * n * n * 4).enumerate() {
+            let z0 = ti * rows_per_thread;
+            scope.spawn(move || {
+                for (zi, zslice) in chunk.chunks_mut(n * n * 4).enumerate() {
+                    let z = z0 + zi;
+                    let w = (z as f32 + 0.5) / n as f32;
+                    for y in 0..n {
+                        let v = (y as f32 + 0.5) / n as f32;
+                        for x in 0..n {
+                            let u = (x as f32 + 0.5) / n as f32;
+                            let p = fbm_perlin3(u * 3.0, v * 3.0, w * 3.0, 3, 4, 0x1234_5678);
+                            let w4 = 1.0 - worley3(u * 4.0, v * 4.0, w * 4.0, 4, 0xDEAD_BEEF);
+                            let w8 = 1.0 - worley3(u * 8.0, v * 8.0, w * 8.0, 8, 0x0BAD_F00D);
+                            let w16 = 1.0 - worley3(u * 16.0, v * 16.0, w * 16.0, 16, 0x1357_9BDF);
+                            let wfbm = w4 * 0.52 + w8 * 0.30 + w16 * 0.18;
+                            let shape = ((wfbm * 0.62 + p * 0.38 - 0.5) * 2.0 + 0.5).clamp(0.0, 1.0);
+                            // Independent cellular erosion mask (different seeds/phase from the
+                            // shape) so boundary detail never lines up with the base puffs.
+                            let e16 = 1.0 - worley3(u * 16.0 + 0.11, v * 16.0 + 0.29, w * 16.0 + 0.07, 16, 0xFEDC_BA98);
+                            let e32 = 1.0 - worley3(u * 32.0 + 0.23, v * 32.0 + 0.41, w * 32.0 + 0.13, 32, 0x0F1E_2D3C);
+                            let erode = (((e16 * 0.55 + e32 * 0.45) - 0.22) * 1.55).clamp(0.0, 1.0);
+                            let wisp = fbm_perlin3(u * 8.0, v * 8.0, w * 8.0, 8, 2, 0x55AA_33CC);
+                            let i = (y * n + x) * 4;
+                            zslice[i] = (shape * 255.0) as u8;
+                            zslice[i + 1] = (erode * 255.0) as u8;
+                            zslice[i + 2] = (wisp * 255.0) as u8;
+                            zslice[i + 3] = 255;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Vanilla `textures/environment/clouds.png` is a 256x256 mask of the cloud layer: every pixel
+/// is one 12x12-block cloud cell (alpha > 0 = cloud). Load it as an R8 occupancy grid for the
+/// fast cloud DDA pass; fall back to a tileable procedural mask if the asset is unavailable.
+fn make_cloud_cells_data(assets: &Assets) -> Vec<u8> {
+    let n = CLOUD_CELL_GRID;
+    let mut out = vec![0u8; n * n];
+    if let Some((w, h, rgba)) = assets.jar_png("textures/environment/clouds.png") {
+        if w as usize == n && h as usize == n && rgba.len() == n * n * 4 {
+            for i in 0..n * n {
+                out[i] = if rgba[i * 4 + 3] >= 128 { 255 } else { 0 };
             }
+            return out;
+        }
+    }
+    for z in 0..n {
+        for x in 0..n {
+            let u = x as f32 / n as f32;
+            let v = z as f32 / n as f32;
+            let f = fbm_perlin3(u * 8.0, v * 8.0, 0.37, 8, 4, 0xC10D_5EED);
+            out[z * n + x] = if f > 0.56 { 255 } else { 0 };
         }
     }
     out
@@ -1049,6 +1097,16 @@ impl SceneRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1122,6 +1180,29 @@ impl SceneRenderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let cloud_cells_data = make_cloud_cells_data(assets);
+        let cloud_cells_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rustcraft_cloud_cells"),
+            size: wgpu::Extent3d { width: CLOUD_CELL_GRID as u32, height: CLOUD_CELL_GRID as u32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &cloud_cells_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cloud_cells_data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(CLOUD_CELL_GRID as u32), rows_per_image: Some(CLOUD_CELL_GRID as u32) },
+            wgpu::Extent3d { width: CLOUD_CELL_GRID as u32, height: CLOUD_CELL_GRID as u32, depth_or_array_layers: 1 },
+        );
+        let cloud_cells_view = cloud_cells_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let scene_bind_group = make_scene_bind_group(
             device,
             &scene_layout,
@@ -1131,6 +1212,7 @@ impl SceneRenderer {
             &item_atlas_view,
             &cloud_noise_view,
             &cloud_noise_sampler,
+            &cloud_cells_view,
             &shadow_view,
             &shadow_sampler,
         );
@@ -1612,6 +1694,8 @@ impl SceneRenderer {
             cloud_noise_view,
             cloud_noise_tex: None,
             cloud_noise_ready: false,
+            _cloud_cells_tex: cloud_cells_tex,
+            cloud_cells_view,
             shadow_view,
             _shadow_tex: shadow_tex,
             shadow_sampler,
@@ -1666,7 +1750,9 @@ impl SceneRenderer {
     /// scene bind group. Only runs once, the first time Realistic Clouds is enabled.
     fn init_cloud_noise(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let n = CLOUD_NOISE_SIZE as u32;
+        let t0 = std::time::Instant::now();
         let data = make_cloud_noise_data();
+        log::debug!("cloud noise volume {}^3 generated in {:.0} ms", n, t0.elapsed().as_secs_f32() * 1000.0);
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rustcraft_cloud_noise"),
             size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
@@ -1704,6 +1790,7 @@ impl SceneRenderer {
             &self.item_atlas_view,
             &self.cloud_noise_view,
             &self.cloud_noise_sampler,
+            &self.cloud_cells_view,
             &self.shadow_view,
             &self.shadow_sampler,
         );
@@ -1866,6 +1953,7 @@ impl SceneRenderer {
                     &self.item_atlas_view,
                     &self.cloud_noise_view,
                     &self.cloud_noise_sampler,
+                    &self.cloud_cells_view,
                     &self.shadow_view,
                     &self.shadow_sampler,
                 );
@@ -2470,3 +2558,4 @@ pub fn install_scene_renderer(render_state: &egui_wgpu::RenderState, assets: &As
 pub fn scene_paint_callback(rect: egui::Rect, bridge: Arc<Mutex<RenderBridge>>) -> egui::PaintCallback {
     egui_wgpu::Callback::new_paint_callback(rect, SceneCallback { bridge })
 }
+
