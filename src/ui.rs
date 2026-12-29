@@ -3024,6 +3024,8 @@ fn draw_performance_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Ga
             });
             let mesh_threads = if game.pool.e_core_workers > 0 {
                 format!("{} ({} pinned to E-cores)", game.pool.threads, game.pool.e_core_workers)
+            } else if game.pool.pinned_workers > 0 {
+                format!("{} (pinned to {} dedicated cores)", game.pool.threads, game.pool.pinned_workers)
             } else {
                 format!("{}", game.pool.threads)
             };
@@ -3066,6 +3068,8 @@ fn draw_performance_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Ga
                 let features = vec![
                     ("Parallel chunk meshing", if game.pool.e_core_workers > 0 {
                         format!("{} worker threads pinned to E-cores - {:.2} ms avg per chunk", game.pool.threads, game.avg_mesh_ms)
+                    } else if game.pool.pinned_workers > 0 {
+                        format!("{} worker threads pinned to dedicated cores - {:.2} ms avg per chunk", game.pool.threads, game.avg_mesh_ms)
                     } else {
                         format!("{} worker threads - {:.2} ms avg per chunk", game.pool.threads, game.avg_mesh_ms)
                     }),

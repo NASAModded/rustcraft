@@ -21,7 +21,7 @@ struct Globals {
   fog_params: vec4<f32>,   // start, end, enabled, render distance
   sky_params: vec4<f32>,   // clouds, hd_clouds, advanced_lighting, animated_water
   light_vp: mat4x4<f32>,   // sun shadow map view-projection
-  shadow_params: vec4<f32>, // x = shadows enabled, y = 1 / map size, z = depth bias, w = unused
+  shadow_params: vec4<f32>, // x = shadows enabled, y = 1 / map size, z = depth bias, w = integrated GPU (cheaper clouds)
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -85,8 +85,10 @@ fn fbm_clouds(p0: vec2<f32>) -> f32 {
   var v = 0.0;
   var norm = 0.0;
   // Five octaves with a per-octave 2D rotation so the noise lattice never lines up with
-  // the cloud plane axes. Contrast is stretched to use the full 0..1 range.
-  for (var i = 0; i < 5; i = i + 1) {
+  // the cloud plane axes (integrated GPUs skip the fifth octave: shadow_params.w > 0.5).
+  // Contrast is stretched to use the full 0..1 range.
+  let octaves: i32 = select(5, 4, g.shadow_params.w > 0.5);
+  for (var i: i32 = 0; i < octaves; i = i + 1) {
     v = v + a * vnoise(p);
     norm = norm + a;
     let r = vec2<f32>(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);

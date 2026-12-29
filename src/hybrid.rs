@@ -53,6 +53,45 @@ impl Topology {
     pub fn is_hybrid(&self) -> bool {
         !self.efficiency_core_masks().is_empty()
     }
+
+    /// Chooses placement for a background worker pool of `requested` threads.
+    ///
+    /// - Hybrid CPUs (Intel 12th gen+): one worker per E-core, pinned there, so the P-cores
+    ///   stay free for the game/render thread.
+    /// - Homogeneous CPUs with at least two physical cores (e.g. 2C/4T Tiger Lake): one worker
+    ///   per physical core except the first, pinned to that core, so the game thread keeps a
+    ///   core of its own instead of oversubscribing a low-core-count chip.
+    /// - Single-core or unknown topology: `requested` unpinned workers (previous behaviour).
+    pub fn worker_slots(&self, requested: usize, max_workers: usize) -> Vec<WorkerSlot> {
+        let max_workers = max_workers.max(1);
+        let e_cores = self.efficiency_core_masks();
+        if !e_cores.is_empty() {
+            return e_cores
+                .into_iter()
+                .take(max_workers)
+                .map(|affinity| WorkerSlot { affinity: Some(affinity), e_core: true })
+                .collect();
+        }
+        if self.cores.len() >= 2 {
+            return self
+                .cores
+                .iter()
+                .skip(1)
+                .take(max_workers)
+                .map(|c| WorkerSlot { affinity: Some(c.affinity), e_core: false })
+                .collect();
+        }
+        vec![WorkerSlot { affinity: None, e_core: false }; requested.max(1)]
+    }
+}
+
+/// Where one background worker should run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerSlot {
+    /// Affinity mask within processor group 0; `None` leaves placement to the OS.
+    pub affinity: Option<usize>,
+    /// True when the slot is a hardware efficiency core (Intel E-core).
+    pub e_core: bool,
 }
 
 /// `LOGICAL_PROCESSOR_RELATIONSHIP::RelationProcessorCore`.
@@ -166,11 +205,11 @@ pub fn detect() -> Topology {
     Topology::default()
 }
 
-/// Pins the calling thread to one E-core and lowers its scheduling priority so background chunk
-/// meshing never competes with the game/render thread for a performance core. Returns `true`
-/// when the affinity was applied.
+/// Pins the calling thread to the given core (affinity mask in processor group 0) and lowers
+/// its scheduling priority so background chunk meshing never competes with the game/render
+/// thread for a performance core. Returns `true` when the affinity was applied.
 #[cfg(windows)]
-pub fn pin_current_thread_to_efficiency_core(affinity: usize) -> bool {
+pub fn pin_worker_thread(affinity: usize) -> bool {
     use std::ffi::c_void;
 
     #[link(name = "kernel32")]
@@ -192,7 +231,7 @@ pub fn pin_current_thread_to_efficiency_core(affinity: usize) -> bool {
 
 /// No-op on platforms without the Win32 scheduling APIs.
 #[cfg(not(windows))]
-pub fn pin_current_thread_to_efficiency_core(_affinity: usize) -> bool {
+pub fn pin_worker_thread(_affinity: usize) -> bool {
     false
 }
 
@@ -257,5 +296,57 @@ mod tests {
         buf.extend_from_slice(&core_entry(0, false, 0x1, 0));
         buf.truncate(CORE_ENTRY_LEN - 4);
         assert!(parse_processor_cores(&buf).is_none());
+    }
+
+    #[test]
+    fn hybrid_worker_slots_use_every_e_core() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&core_entry(1, true, 0x3, 0));
+        buf.extend_from_slice(&core_entry(1, true, 0xc, 0));
+        for i in 0..8u64 {
+            buf.extend_from_slice(&core_entry(0, false, 0x10 << i, 0));
+        }
+        let topo = Topology { cores: parse_processor_cores(&buf).unwrap() };
+        let slots = topo.worker_slots(3, 8);
+        assert_eq!(slots.len(), 8);
+        assert!(slots.iter().all(|s| s.e_core && s.affinity.is_some()));
+        assert_eq!(slots[0].affinity, Some(0x10));
+        // Capped at max_workers.
+        assert_eq!(topo.worker_slots(3, 4).len(), 4);
+    }
+
+    #[test]
+    fn homogeneous_worker_slots_leave_the_first_core_for_the_game_thread() {
+        // 2C/4T Tiger Lake (i3-1115G4): 3 workers would oversubscribe 2 cores; use 1 pinned
+        // worker on the second physical core instead.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&core_entry(0, true, 0x3, 0));
+        buf.extend_from_slice(&core_entry(0, true, 0xc, 0));
+        let topo = Topology { cores: parse_processor_cores(&buf).unwrap() };
+        let slots = topo.worker_slots(3, 8);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0], WorkerSlot { affinity: Some(0xc), e_core: false });
+
+        // 4C/8T: 3 workers on cores 1..3.
+        let mut buf = Vec::new();
+        for i in 0..4u64 {
+            buf.extend_from_slice(&core_entry(0, true, 0x3 << (i * 2), 0));
+        }
+        let topo = Topology { cores: parse_processor_cores(&buf).unwrap() };
+        let slots = topo.worker_slots(7, 8);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[0].affinity, Some(0xc));
+        assert_eq!(slots[1].affinity, Some(0x30));
+        assert_eq!(slots[2].affinity, Some(0xc0));
+        assert!(slots.iter().all(|s| !s.e_core));
+    }
+
+    #[test]
+    fn unknown_topology_falls_back_to_requested_unpinned_workers() {
+        let slots = Topology::default().worker_slots(3, 8);
+        assert_eq!(slots.len(), 3);
+        assert!(slots.iter().all(|s| s.affinity.is_none() && !s.e_core));
+        let single = Topology { cores: vec![CoreInfo { efficiency_class: 0, affinity: 0x3, smt: true }] };
+        assert_eq!(single.worker_slots(2, 8), vec![WorkerSlot { affinity: None, e_core: false }; 2]);
     }
 }

@@ -194,25 +194,72 @@ fn read_paletted_container(r: &mut Reader, entries: usize, global_bits: u8) -> R
     if bits == 0 {
         return Ok(vec![single; entries]);
     }
-    let mask: u64 = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-    let mut out = Vec::with_capacity(entries);
-    for i in 0..entries {
-        let li = i / vals_per_long as usize;
-        let shift = ((i % vals_per_long as usize) * bits as usize) as u32;
-        let raw = if li < longs.len() {
-            ((longs[li] >> shift) & mask) as usize
-        } else {
-            0
-        };
-        let val = if bits <= 8 {
-            palette.get(raw).copied().unwrap_or(0)
-        } else {
-            raw.clamp(0, u16::MAX as usize) as u16
-        };
-        out.push(val);
-    }
     let _ = global_bits;
-    Ok(out)
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::simd::avx2_fma_bmi2() {
+            // SAFETY: the CPU supports AVX2, FMA and BMI2 (checked above).
+            return Ok(unsafe { unpack_paletted_avx2(bits, entries, vals_per_long, &palette, &longs) });
+        }
+    }
+    Ok(unpack_paletted(bits, entries, vals_per_long, &palette, &longs))
+}
+
+/// Unpacks `entries` palette indices from the packed long array. Walks the longs and bit
+/// offsets sequentially instead of dividing/modulo-ing per entry (the old loop ran one
+/// integer division per block, 4096 per section).
+#[inline(always)]
+fn unpack_paletted(bits: u32, entries: usize, vals_per_long: u32, palette: &[u16], longs: &[u64]) -> Vec<u16> {
+    let mask: u64 = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let per_long = vals_per_long as usize;
+    let mut out = vec![0u16; entries];
+    let mut i = 0usize;
+    if bits <= 8 {
+        // Indirect palette: out-of-range index behaves like the old `palette.get(raw).unwrap_or(0)`
+        // and missing data reads raw 0, i.e. `palette[0]` (or 0 for an empty palette).
+        let missing = palette.first().copied().unwrap_or(0);
+        for &l in longs {
+            let mut shift = 0u32;
+            for _ in 0..per_long {
+                if i >= entries {
+                    break;
+                }
+                let raw = ((l >> shift) & mask) as usize;
+                out[i] = palette.get(raw).copied().unwrap_or(0);
+                i += 1;
+                shift += bits;
+            }
+            if i >= entries {
+                break;
+            }
+        }
+        if i < entries {
+            out[i..].fill(missing);
+        }
+    } else {
+        // Direct global palette (state ids): missing entries stay 0, matching raw 0 clamped.
+        for &l in longs {
+            let mut shift = 0u32;
+            for _ in 0..per_long {
+                if i >= entries {
+                    break;
+                }
+                out[i] = (((l >> shift) & mask).min(u16::MAX as u64)) as u16;
+                i += 1;
+                shift += bits;
+            }
+            if i >= entries {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma,bmi2")]
+unsafe fn unpack_paletted_avx2(bits: u32, entries: usize, vals_per_long: u32, palette: &[u16], longs: &[u64]) -> Vec<u16> {
+    unpack_paletted(bits, entries, vals_per_long, palette, longs)
 }
 
 /// Decodes the section byte blob from a level_chunk_with_light packet.

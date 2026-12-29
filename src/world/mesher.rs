@@ -1,10 +1,13 @@
 //! Background chunk meshing pool. Chunks are immutable snapshots (`Arc<Chunk>`),
 //! so workers never block the network/game thread while baking geometry.
 //!
-//! On hybrid CPUs (Intel 12th gen and newer: P-cores + E-cores) the pool runs one worker per
-//! efficiency core, pinned to that core and at below-normal priority, so the performance cores
-//! stay free for the game/render thread. On homogeneous CPUs it keeps the classic worker count
-//! and leaves thread placement to the OS scheduler.
+//! Worker placement is topology-aware (see `crate::hybrid`):
+//! - Hybrid CPUs (Intel 12th gen and newer: P-cores + E-cores): one worker per E-core, pinned
+//!   to that core at below-normal priority, so the P-cores stay free for the game/render thread.
+//! - Homogeneous CPUs with 2+ physical cores (e.g. 2C/4T Tiger Lake): one worker per physical
+//!   core except the first, pinned there, so the game thread keeps a core of its own instead of
+//!   oversubscribing a low-core-count CPU.
+//! - Single-core / unknown topology: the requested worker count, unpinned.
 
 use crate::world::assets::Assets;
 use crate::world::chunk::Chunk;
@@ -16,8 +19,8 @@ use std::time::Instant;
 
 pub type ChunkPos = (i32, i32);
 
-/// Upper bound on workers pinned to E-cores (matches the classic 8-thread ceiling).
-const MAX_E_CORE_WORKERS: usize = 8;
+/// Upper bound on pinned workers (matches the classic 8-thread ceiling).
+const MAX_WORKERS: usize = 8;
 
 pub struct MeshJob {
     pub pos: ChunkPos,
@@ -39,20 +42,13 @@ pub struct MeshPool {
     pub threads: usize,
     /// Workers pinned to hardware efficiency cores (0 on homogeneous / non-Windows hosts).
     pub e_core_workers: usize,
+    /// Workers pinned to a dedicated physical core (0 when placement is left to the OS).
+    pub pinned_workers: usize,
 }
 
-/// Decides how many mesh workers to spawn and which E-core (if any) each one is pinned to.
-fn worker_plan(requested: usize) -> Vec<Option<usize>> {
-    let e_cores = crate::hybrid::detect().efficiency_core_masks();
-    if e_cores.is_empty() {
-        vec![None; requested.max(1)]
-    } else {
-        e_cores
-            .into_iter()
-            .take(MAX_E_CORE_WORKERS)
-            .map(Some)
-            .collect()
-    }
+/// Decides how many mesh workers to spawn and which core (if any) each one is pinned to.
+fn worker_plan(requested: usize) -> Vec<crate::hybrid::WorkerSlot> {
+    crate::hybrid::detect().worker_slots(requested, MAX_WORKERS)
 }
 
 impl MeshPool {
@@ -62,11 +58,14 @@ impl MeshPool {
         let job_rx = Arc::new(Mutex::new(job_rx));
         let plan = worker_plan(threads);
         let threads = plan.len();
-        let e_core_workers = plan.iter().filter(|a| a.is_some()).count();
+        let e_core_workers = plan.iter().filter(|s| s.e_core).count();
+        let pinned_workers = plan.iter().filter(|s| s.affinity.is_some()).count();
         if e_core_workers > 0 {
             log::info!("hybrid CPU: {e_core_workers} mesh workers pinned to E-cores; P-cores stay free for the game/render thread");
+        } else if pinned_workers > 0 {
+            log::info!("mesh pool: {pinned_workers} workers pinned to dedicated physical cores (game thread keeps the rest)");
         }
-        for (i, affinity) in plan.into_iter().enumerate() {
+        for (i, slot) in plan.into_iter().enumerate() {
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
             let assets = assets.clone();
@@ -74,8 +73,8 @@ impl MeshPool {
             let _ = std::thread::Builder::new()
                 .name(format!("rustcraft-mesh-{i}"))
                 .spawn(move || {
-                    if let Some(mask) = affinity {
-                        crate::hybrid::pin_current_thread_to_efficiency_core(mask);
+                    if let Some(mask) = slot.affinity {
+                        crate::hybrid::pin_worker_thread(mask);
                     }
                     loop {
                         let job = {
@@ -105,6 +104,6 @@ impl MeshPool {
                     }
                 });
         }
-        Self { tx, rx, threads, e_core_workers }
+        Self { tx, rx, threads, e_core_workers, pinned_workers }
     }
 }

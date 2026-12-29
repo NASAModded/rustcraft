@@ -128,7 +128,28 @@ impl<'a> Editor<'a> {
 }
 
 /// Bucketed max-propagation from `seeds` (existing light cells / restored sources).
+/// Dispatches to an AVX2/FMA/BMI2 build of the same loop when the CPU supports it.
+#[inline]
 fn propagate(ed: &mut Editor, sky: bool, seeds: &[(i32, i32, i32)]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::simd::avx2_fma_bmi2() {
+            // SAFETY: the CPU supports AVX2, FMA and BMI2 (checked above).
+            unsafe { propagate_avx2(ed, sky, seeds) };
+            return;
+        }
+    }
+    propagate_impl(ed, sky, seeds);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma,bmi2")]
+unsafe fn propagate_avx2(ed: &mut Editor, sky: bool, seeds: &[(i32, i32, i32)]) {
+    propagate_impl(ed, sky, seeds);
+}
+
+#[inline(always)]
+fn propagate_impl(ed: &mut Editor, sky: bool, seeds: &[(i32, i32, i32)]) {
     let mut buckets: [Vec<(i32, i32, i32)>; 16] = std::array::from_fn(|_| Vec::new());
     for &(x, y, z) in seeds {
         if !ed.loaded(x, z) {
@@ -146,19 +167,26 @@ fn propagate(ed: &mut Editor, sky: bool, seeds: &[(i32, i32, i32)]) {
             }
             for d in DIRS {
                 let (nx, ny, nz) = (x + d.0, y + d.1, z + d.2);
-                if !ed.loaded(nx, nz) {
+                // One chunk-table lookup per neighbour cell (was: loaded + col_bounds +
+                // opacity + get_light, four separate HashMap probes for the same chunk).
+                let registry = ed.registry;
+                let Some(c) = ed.chunks.get(&chunk_pos(nx, nz)) else { continue };
+                if ny < c.min_y || ny >= c.min_y + c.height {
                     continue;
                 }
-                let Some((min_y, top)) = ed.col_bounds(nx, nz) else { continue };
-                if ny < min_y || ny >= top {
-                    continue;
-                }
-                let cost = ed.opacity(nx, ny, nz).max(1);
+                let (lx, lz) = (nx.rem_euclid(16), nz.rem_euclid(16));
+                let state = c.get_block(lx, ny, lz);
+                let cost = if state == 0 {
+                    1
+                } else {
+                    registry.meta_of_state(state as u32).filter_light.min(15).max(1)
+                };
                 if cost >= lvl {
                     continue;
                 }
                 let cand = lvl - cost;
-                if cand > ed.get_light(sky, nx, ny, nz) {
+                let cur = if sky { c.sky_light_at(lx, ny, lz) } else { c.block_light_at(lx, ny, lz) };
+                if cand > cur {
                     ed.set_light(sky, nx, ny, nz, cand);
                     buckets[cand as usize].push((nx, ny, nz));
                 }

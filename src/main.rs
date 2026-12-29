@@ -11,6 +11,7 @@ mod nbt;
 mod perf;
 mod recipes;
 mod render;
+mod simd;
 mod ui;
 mod update;
 mod world;

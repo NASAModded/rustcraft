@@ -143,6 +143,10 @@ pub struct PerfTracker {
     pub cpu_ms: f32,
     pub last_scale_change: f32,
     pub auto_scale_limited: bool,
+    /// Running sum of `history` (kept incrementally so the average is O(1)).
+    sum_ms: f64,
+    /// Reusable sort buffer for the p99 percentile (no per-frame allocation).
+    sorted: Vec<f32>,
 }
 
 impl PerfTracker {
@@ -167,6 +171,8 @@ impl PerfTracker {
             cpu_ms: 0.0,
             last_scale_change: 0.0,
             auto_scale_limited: false,
+            sum_ms: 0.0,
+            sorted: Vec::with_capacity(240),
         };
         t.sync_settings(settings);
         t
@@ -174,6 +180,7 @@ impl PerfTracker {
 
     pub fn reset_stats(&mut self) {
         self.history.clear();
+        self.sum_ms = 0.0;
     }
 
     pub fn sync_settings(&mut self, settings: &Settings) {
@@ -201,19 +208,22 @@ impl PerfTracker {
     pub fn on_frame(&mut self, dt_ms: f32, settings: &mut Settings, paused: bool) -> bool {
         let dt = dt_ms.clamp(0.1, 500.0);
         self.history.push_back(dt);
+        self.sum_ms += dt as f64;
         if self.history.len() > self.max_len {
-            self.history.pop_front();
+            if let Some(old) = self.history.pop_front() {
+                self.sum_ms -= old as f64;
+            }
         }
         let n = self.history.len();
         if n > 0 {
-            let sum: f32 = self.history.iter().sum();
-            self.avg_ms = sum / n as f32;
+            self.avg_ms = (self.sum_ms / n as f64) as f32;
             self.fps = 1000.0 / self.avg_ms.max(0.001);
-            let mut sorted: Vec<f32> = self.history.iter().copied().collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let idx = ((sorted.len() as f32 - 1.0) * 0.99).round() as usize;
-            self.p99_ms = sorted[idx.min(sorted.len() - 1)];
-            self.worst_ms = *sorted.last().unwrap_or(&dt);
+            self.sorted.clear();
+            self.sorted.extend(self.history.iter().copied());
+            self.sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((self.sorted.len() as f32 - 1.0) * 0.99).round() as usize;
+            self.p99_ms = self.sorted[idx.min(self.sorted.len() - 1)];
+            self.worst_ms = *self.sorted.last().unwrap_or(&dt);
         }
         for (age, _) in self.optimizer_events.iter_mut() {
             *age += dt / 1000.0;

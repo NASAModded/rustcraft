@@ -216,6 +216,7 @@ fn normal_axis(dir: u8) -> usize {
 }
 
 /// Computes ambient occlusion level and smooth (sky, block) light for one face corner.
+#[inline]
 fn corner_ao_light(
     view: &ChunkView,
     table: &StateTable,
@@ -319,7 +320,26 @@ fn push_quad(
 }
 
 /// Builds the mesh for `view.center`. All block states in the 3x3 neighborhood are baked on demand.
+/// Dispatches to an AVX2/FMA/BMI2 build of the same code when the CPU supports it.
 pub fn mesh_chunk(view: &ChunkView, assets: &Assets, registry: &Registry) -> ChunkMesh {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::simd::avx2_fma_bmi2() {
+            // SAFETY: the CPU supports AVX2, FMA and BMI2 (checked above).
+            return unsafe { mesh_chunk_avx2(view, assets, registry) };
+        }
+    }
+    mesh_chunk_impl(view, assets, registry)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma,bmi2")]
+unsafe fn mesh_chunk_avx2(view: &ChunkView, assets: &Assets, registry: &Registry) -> ChunkMesh {
+    mesh_chunk_impl(view, assets, registry)
+}
+
+#[inline(always)]
+fn mesh_chunk_impl(view: &ChunkView, assets: &Assets, registry: &Registry) -> ChunkMesh {
     // Collect every state id that can appear in this neighborhood in a 65536-bit bitset
     // (u16 states), so the 3x3 neighborhood is scanned with no hashing or per-block allocation.
     let mut present = [0u64; 1024];
