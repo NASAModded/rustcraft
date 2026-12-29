@@ -28,11 +28,14 @@ pub struct AppOptions {
     pub open_perf: bool,
     pub no_update_check: bool,
     pub quit_after: Option<f32>,
+    /// Error shown on the setup/launcher screen when a local client jar exists but could not be read.
+    pub setup_error: Option<String>,
 }
 
 pub struct App {
     registry: Arc<Registry>,
-    assets: Arc<Assets>,
+    /// `None` until the vanilla 1.21.1 client jar has been downloaded (or loaded).
+    assets: Option<Arc<Assets>>,
     settings: Settings,
     data_dir: PathBuf,
     bridge: Arc<Mutex<RenderBridge>>,
@@ -41,6 +44,8 @@ pub struct App {
     painter: Option<egui_wgpu::winit::Painter>,
     egui_state: Option<egui_winit::State>,
     ui: Option<UiState>,
+    /// First-run launcher state; `Some` while the setup screen is shown.
+    setup: Option<crate::launcher::SetupState>,
     window: Option<Arc<Window>>,
     last_frame: Instant,
     start_time: Instant,
@@ -54,23 +59,32 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(registry: Arc<Registry>, assets: Arc<Assets>, settings: Settings, data_dir: PathBuf, opts: AppOptions) -> Self {
+    pub fn new(registry: Arc<Registry>, assets: Option<Arc<Assets>>, settings: Settings, data_dir: PathBuf, opts: AppOptions) -> Self {
         let egui_ctx = egui::Context::default();
         ui::apply_style(&egui_ctx);
         let bridge = Arc::new(Mutex::new(RenderBridge::default()));
-        let mut game = Game::new(registry.clone(), assets.clone(), settings.clone(), bridge.clone());
-        game.enable_audio(&data_dir);
+        let game = assets.as_ref().map(|a| {
+            let mut g = Game::new(registry.clone(), a.clone(), settings.clone(), bridge.clone());
+            g.enable_audio(&data_dir);
+            g
+        });
+        let setup = if assets.is_none() {
+            Some(crate::launcher::SetupState::new(&data_dir, opts.setup_error.clone()))
+        } else {
+            None
+        };
         Self {
             registry,
             assets,
             settings,
             data_dir,
             bridge,
-            game: Some(game),
+            game,
             egui_ctx,
             painter: None,
             egui_state: None,
             ui: None,
+            setup,
             window: None,
             last_frame: Instant::now(),
             start_time: Instant::now(),
@@ -102,27 +116,6 @@ impl App {
             eprintln!("wgpu render state unavailable");
             std::process::exit(1);
         };
-        install_scene_renderer(&rs, &self.assets);
-        let mut ui_state = UiState::new(&ctx, &self.assets, &self.data_dir);
-        let auto_update = self.game.as_ref().map(|g| g.settings.auto_update).unwrap_or(self.settings.auto_update);
-        if auto_update && !self.opts.no_update_check {
-            ui_state.updater.check_async();
-        }
-        if let Some(acc) = ui_state.account.clone() {
-            if let Some(game) = self.game.as_mut() {
-                game.set_account(Some(acc.clone()));
-                game.settings.username = acc.name;
-            }
-        }
-        let info = rs.adapter.get_info();
-        ui_state.gpu_name = format!("{} - {:?}", info.name, info.backend);
-        log::info!("GPU: {} ({:?})", info.name, info.backend);
-        if let Some(addr) = self.opts.autoconnect.clone() {
-            ui_state.autotest_join = Some(addr);
-        }
-        if self.opts.start_debug {
-            ui_state.show_debug = true;
-        }
         let egui_state = egui_winit::State::new(
             ctx.clone(),
             ViewportId::ROOT,
@@ -133,10 +126,49 @@ impl App {
         );
         self.painter = Some(painter);
         self.egui_state = Some(egui_state);
-        self.ui = Some(ui_state);
         self.window = Some(window);
         self.last_frame = Instant::now();
         self.start_time = Instant::now();
+        if let Some(assets) = self.assets.clone() {
+            self.activate_assets(assets, &rs);
+        } else {
+            log::info!("no Minecraft 1.21.1 client jar loaded yet - showing the built-in setup screen");
+        }
+        self.egui_ctx.request_repaint();
+    }
+
+    /// Called once the vanilla assets are available (at startup or after the launcher download):
+    /// assembles the scene renderer, the game session and the menu UI.
+    fn activate_assets(&mut self, assets: Arc<Assets>, rs: &egui_wgpu::RenderState) {
+        install_scene_renderer(rs, &assets);
+        let mut game = Game::new(self.registry.clone(), assets.clone(), self.settings.clone(), self.bridge.clone());
+        game.enable_audio(&self.data_dir);
+        let auto_update = game.settings.auto_update;
+        let mut ui_state = UiState::new(&self.egui_ctx, &assets, &self.data_dir);
+        if auto_update && !self.opts.no_update_check {
+            ui_state.updater.check_async();
+        }
+        if let Some(acc) = ui_state.account.clone() {
+            game.set_account(Some(acc.clone()));
+            game.settings.username = acc.name;
+        }
+        let info = rs.adapter.get_info();
+        ui_state.gpu_name = format!("{} - {:?}", info.name, info.backend);
+        log::info!("GPU: {} ({:?})", info.name, info.backend);
+        if let Some(addr) = self.opts.autoconnect.clone() {
+            ui_state.autotest_join = Some(addr);
+        }
+        if self.opts.start_debug {
+            ui_state.show_debug = true;
+        }
+        self.assets = Some(assets);
+        self.game = Some(game);
+        self.ui = Some(ui_state);
+        self.setup = None;
+        if let Some(w) = &self.window {
+            w.set_title("RustCraft - Minecraft 1.21.1 Client");
+        }
+        self.last_frame = Instant::now();
         // Initial ping sweep once UI is alive.
         if let Some(ui) = self.ui.as_mut() {
             ui.refresh_pings();
@@ -151,12 +183,105 @@ impl App {
                 ui::launch_local_world(ui_state, &self.data_dir, entry);
             }
         }
+    }
+
+    /// Loads the freshly downloaded vanilla assets and enters the normal menu.
+    fn finish_setup(&mut self, jar: PathBuf) {
+        let Some(rs) = self.painter.as_ref().and_then(|p| p.render_state()) else {
+            if let Some(setup) = self.setup.as_mut() {
+                setup.phase = crate::launcher::SetupPhase::Failed("The graphics surface is unavailable. Please restart RustCraft.".into());
+            }
+            return;
+        };
+        match Assets::load(&jar, &self.registry) {
+            Ok(a) => {
+                log::info!("loaded vanilla 1.21.1 assets from {}", jar.display());
+                self.activate_assets(Arc::new(a), &rs);
+                self.egui_ctx.request_repaint();
+            }
+            Err(e) => {
+                let msg = format!("Downloaded the client jar but could not load the vanilla assets: {e:#}");
+                log::error!("{msg}");
+                if let Some(setup) = self.setup.as_mut() {
+                    setup.phase = crate::launcher::SetupPhase::Failed(msg);
+                }
+            }
+        }
+    }
+
+    /// Redraw path used while the first-run setup/launcher screen is shown (no assets loaded yet).
+    fn handle_setup_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(window), Some(painter), Some(egui_state)) =
+            (self.window.clone(), self.painter.as_mut(), self.egui_state.as_mut())
+        else {
+            return;
+        };
+        self.last_frame = Instant::now();
+        self.frame_count += 1;
+        let mut pending_jar: Option<PathBuf> = None;
+        if let Some(setup) = self.setup.as_mut() {
+            setup.poll();
+            pending_jar = setup.pending_jar.take();
+        }
+        let raw_input = egui_state.take_egui_input(&window);
+        let mut action = crate::launcher::SetupAction::None;
+        let data_dir = self.data_dir.clone();
+        let full_output = self.egui_ctx.run_pass(raw_input, |ctx| {
+            if let Some(setup) = self.setup.as_ref() {
+                action = crate::launcher::draw_setup(ctx, setup, &data_dir);
+            }
+        });
+        egui_state.handle_platform_output(&window, full_output.platform_output);
+        let ppp = full_output.pixels_per_point;
+        let clipped = self.egui_ctx.tessellate(full_output.shapes, ppp);
+        let mut textures_delta = full_output.textures_delta;
+        let clear = [0.035, 0.043, 0.062, 1.0];
+        painter.paint_and_update_textures(
+            ViewportId::ROOT,
+            ppp,
+            clear,
+            &clipped,
+            &mut textures_delta,
+            Vec::new(),
+            &window,
+        );
+        if let Some(limit) = self.opts.quit_after {
+            if self.start_time.elapsed().as_secs_f32() >= limit {
+                event_loop.exit();
+                return;
+            }
+        }
+        match action {
+            crate::launcher::SetupAction::Download => {
+                if let Some(setup) = self.setup.as_mut() {
+                    setup.start_download();
+                }
+            }
+            crate::launcher::SetupAction::Quit => {
+                event_loop.exit();
+                return;
+            }
+            crate::launcher::SetupAction::None => {}
+        }
+        if let Some(jar) = pending_jar {
+            self.finish_setup(jar);
+        }
         self.egui_ctx.request_repaint();
     }
 
     fn handle_redraw(&mut self, event_loop: &ActiveEventLoop) {
-        let (Some(window), Some(painter), Some(egui_state), Some(ui), Some(game)) =
-            (self.window.clone(), self.painter.as_mut(), self.egui_state.as_mut(), self.ui.as_mut(), self.game.as_mut())
+        if self.game.is_none() {
+            self.handle_setup_redraw(event_loop);
+            return;
+        }
+        let (Some(window), Some(painter), Some(egui_state), Some(ui), Some(game), Some(assets)) = (
+            self.window.clone(),
+            self.painter.as_mut(),
+            self.egui_state.as_mut(),
+            self.ui.as_mut(),
+            self.game.as_mut(),
+            self.assets.clone(),
+        )
         else {
             return;
         };
@@ -229,7 +354,7 @@ impl App {
             self.was_dead = false;
         }
         // Keep HUD item icons warm for hotbar entries.
-        ui.ensure_all_hotbar_icons(&self.egui_ctx, &self.assets, &self.registry, game);
+        ui.ensure_all_hotbar_icons(&self.egui_ctx, &assets, &self.registry, game);
 
         // --- egui frame ---
         let raw_input = egui_state.take_egui_input(&window);
@@ -481,8 +606,13 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+        let title = if self.assets.is_some() {
+            "RustCraft - Minecraft 1.21.1 Client"
+        } else {
+            "RustCraft Setup - Minecraft 1.21.1"
+        };
         let attrs = Window::default_attributes()
-            .with_title("RustCraft - Minecraft 1.21.1 Client")
+            .with_title(title)
             .with_inner_size(LogicalSize::new(self.opts.width as f64, self.opts.height as f64))
             .with_min_inner_size(LogicalSize::new(960.0, 600.0));
         let window = match event_loop.create_window(attrs) {

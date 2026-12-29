@@ -5,11 +5,17 @@
 RustCraft is a real Minecraft client, not a lookalike voxel game. It speaks the Minecraft Java Edition
 protocol, logs into real servers (offline-mode and online-mode), decodes their chunk and light packets,
 and renders the world with the official vanilla block models, textures, HUD sprites, sounds and item icons
-from your own Minecraft 1.21.1 installation. The rendering, networking, world storage, physics, audio and
-mesh pipeline are all native Rust (`wgpu` + `winit` + `cpal`), so the optimizations live inside the client
-rather than being bolted on after the fact.
+from the official Minecraft: Java Edition 1.21.1 client jar. No Minecraft installation is required: on first
+launch RustCraft's built-in setup screen downloads the official 1.21.1 client jar straight from Mojang (with
+progress and SHA-1 verification) and caches it in its data folder. The rendering, networking, world storage,
+physics, audio and mesh pipeline are all native Rust (`wgpu` + `winit` + `cpal`), so the optimizations live
+inside the client rather than being bolted on after the fact.
 
 **Download:** grab the latest `RustCraft-Setup-<version>.exe` from [GitHub Releases](https://github.com/NASAModded/rustcraft/releases) and run it - per-user install, Start Menu and optional desktop shortcuts, an uninstaller, and built-in automatic updates. Source, releases and issue tracking live at [github.com/NASAModded/rustcraft](https://github.com/NASAModded/rustcraft).
+
+| First-run setup (built-in 1.21.1 downloader) | Download progress (SHA-1 verified) |
+| --- | --- |
+| ![Setup](docs/setup.png) | ![Download](docs/setup-download.png) |
 
 ![HUD: boss bar, title, scoreboard, remote player and vanilla lighting](docs/hud.png)
 
@@ -374,22 +380,32 @@ values on your machine.
 ## Quick start (Windows)
 
 ```powershell
-# 1. Fetch the official Minecraft 1.21.1 client jar (or reuse a Fabric Loom cache copy).
-#    RustCraft contains no Mojang assets; it reads them from this jar at runtime.
-powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
-
-# 2. Build and run with the built-in asset discovery (Release build strongly recommended).
+# Build and run (Release build strongly recommended). No jar needs to be installed beforehand:
+# on first launch RustCraft opens its setup/launcher screen and can download the official
+# Minecraft: Java Edition 1.21.1 client jar from Mojang directly.
 cargo run --release
 ```
 
-`scripts/setup.ps1` first looks for
-`%USERPROFILE%\.gradle\caches\fabric-loom\1.21.1\minecraft-client.jar`; if absent it downloads version 1.21.1's
-client jar from Mojang's public version manifest and verifies its SHA-1. You can also pass `--client-jar <path>`
-or set `RUSTCRAFT_MC_JAR`. RustCraft never redistributes Mojang assets or code. You still need your own copy of
-Minecraft for any server that requires a legitimate account.
+- **Built-in first-run setup (launcher):** when no Minecraft 1.21.1 client jar is found, RustCraft opens a
+  launcher-style setup screen with a **Download Minecraft 1.21.1** button. It fetches the official client jar
+  (~26 MB) from Mojang's public version manifest (`piston-meta.mojang.com` → version file → `piston-data.mojang.com`),
+  shows live progress, verifies the file against Mojang's SHA-1 and caches it at
+  `<data dir>\assets\minecraft-client.jar` (default `%APPDATA%\RustCraft\RustCraft\data\assets\minecraft-client.jar`).
+  RustCraft then loads the vanilla textures/models/language files and opens the main menu; later launches reuse the
+  cached jar and skip setup. If a download or asset load fails, the setup screen shows the error and a **Retry
+  download** button.
+- **Headless download:** `RustCraft.exe --download-assets` fetches and verifies the jar (into `<data dir>\assets`, or
+  `--data-dir <path>`) without opening a window - handy for scripts and CI.
+- **Existing jars still work:** an explicit `--client-jar <path>`, `RUSTCRAFT_MC_JAR`,
+  `assets\minecraft-client.jar` next to `RustCraft.exe` or in the working directory, a Fabric Loom cache copy
+  (`%USERPROFILE%\.gradle\caches\fabric-loom\1.21.1\minecraft-client.jar`), a local Minecraft installation
+  (`%APPDATA%\.minecraft\versions\1.21.1\1.21.1.jar`) and the original `scripts/setup.ps1` PowerShell helper are all
+  detected automatically. RustCraft never redistributes Mojang assets or code; the client jar is downloaded straight
+  from Mojang's servers at your request. You still need your own copy of Minecraft for any server that requires a
+  legitimate account.
 
-On Linux/macOS, build the same crate and point `--client-jar` at a 1.21.1 client jar. (Development and testing so
-far were done on Windows.)
+On Linux/macOS, build the same crate; the built-in setup screen / `--download-assets` work there too, or point
+`--client-jar` at a 1.21.1 client jar. (Development and testing so far were done on Windows.)
 
 ### Connecting
 
@@ -414,9 +430,10 @@ far were done on Windows.)
   desktop shortcut, registers an uninstaller in Windows Settings → Apps, and bundles `RustCraft.exe`, `README.txt`,
   `RustCraft.ico` and `scripts\setup.ps1`. Settings, worlds, accounts and resource packs stay in the data folder
   (`%APPDATA%\RustCraft\RustCraft\data` by default) and are never touched by updates. Vanilla assets are still not
-  redistributed: RustCraft finds your own Minecraft 1.21.1 client jar automatically
-  (`%APPDATA%\.minecraft\versions\1.21.1\1.21.1.jar` etc.) or you run the bundled `scripts\setup.ps1` / pass
-  `--client-jar <path>`.
+  redistributed: on first launch the built-in setup screen downloads the official 1.21.1 client jar from Mojang
+  (SHA-1 verified, cached under the data folder); existing jars (`%APPDATA%\.minecraft\versions\1.21.1\1.21.1.jar`,
+  `assets\minecraft-client.jar` next to the exe, `--client-jar <path>`) are detected automatically. `RustCraft.exe
+  --download-assets` performs the download headlessly.
 - **Auto-updates:** on startup RustCraft checks the latest release at
   `https://api.github.com/repos/NASAModded/rustcraft/releases/latest` on a background thread (15 s timeout, never
   blocks the game). When a newer version exists the main menu shows an update banner (**Install now** / **What's new**
@@ -477,8 +494,9 @@ Useful flags: `--world <name>` (open or create a singleplayer world), `--ping ho
 
 ```
 src/
-  main.rs              CLI, jar discovery, diagnostics (--ping/--probe/--probe-game/--assets-test)
-  app.rs               winit ApplicationHandler, pointer capture, input, egui/wgpu frame loop
+  main.rs              CLI, jar discovery (data-dir cache, --client-jar, env, .minecraft), diagnostics
+  app.rs               winit ApplicationHandler, pointer capture, input, egui/wgpu frame loop, setup-mode handoff
+  launcher.rs          first-run setup / launcher: downloads the official 1.21.1 client jar from Mojang (progress, SHA-1), setup screen
   audio.rs             sound event table, asset-index/CDN download, Vorbis decode, mixer, synth fallback
   ui.rs                server list, Microsoft sign-in modal, HUD, boss bars, scoreboard, titles, chat,
                        survival/creative inventory, sign editor, book editor/viewer, pause/options, About & updates tab
@@ -527,7 +545,7 @@ resources/
   sound_events.json    official 1.21.1 sound-event registry id -> name table
   entity_types.json    official 1.21.1 entity-type registry id -> name table
   particle_types.json  official 1.21.1 particle-type registry id -> name table
-scripts/setup.ps1      fetch/verify the user's 1.21.1 client jar (no Mojang assets bundled)
+scripts/setup.ps1      optional PowerShell helper that fetches/verifies a 1.21.1 client jar (the app can download it itself)
 scripts/build_installer.ps1  builds the Inno Setup installer + SHA256SUMS.txt into dist/
 scripts/pack_vanilla_models.js  packs the vanilla entity model dump into src/render/vanilla_models.bin
 installer/rustcraft.iss  Inno Setup script (per-user install, shortcuts, uninstaller)
@@ -540,8 +558,9 @@ Block states, block metadata and item IDs in `resources/registry.json`, and the 
 `registries.json`, `packets.json`) and public Minecraft data metadata for hardness/bounding boxes. The entity model
 geometry in `src/render/vanilla_models.bin` (part pivots, rotations, cuboid quads and UVs) was extracted from the
 1.21.1 client's own entity model definitions so mobs match vanilla 1:1; it contains geometry/UV data only. All textures,
-block model JSON, language strings and HUD sprites are read from the user-supplied client jar at runtime; sounds are
-fetched from Mojang's asset CDN on demand.
+block model JSON, language strings and HUD sprites are read from the official 1.21.1 client jar at runtime (downloaded
+from Mojang by the built-in setup screen or `--download-assets`, or supplied via `--client-jar`); sounds are fetched
+from Mojang's asset CDN on demand. No Mojang assets or code are redistributed with RustCraft.
 
 ---
 
@@ -564,6 +583,8 @@ sprinting (state machine, FOV boost, dust particles, server sync), offhand swap/
 sky/block relighting on block edits, local dropped-item physics, continuous mining swing, improved water shading,
 optional Perlin-Worley volumetric clouds and an optional shader-style lighting path (2048² PCF sun shadow map,
 HDR sky/fog/lighting, bloom, filmic tonemap), a Windows setup installer with GitHub Releases auto-updates,
+a built-in first-run launcher/setup screen that downloads the official Minecraft 1.21.1 client jar from Mojang
+(progress, SHA-1 check, cached in the data folder; `--download-assets` for headless use),
 third-person camera with
 your own armored body, dropped items and projectiles,
 **every mob type in 1.21.1 rendered with its exact vanilla model geometry and textures** (humanoids, villagers/illagers

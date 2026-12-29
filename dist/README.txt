@@ -14,20 +14,27 @@ card, release notes and the startup-check switch. Installing an update downloads
 runs it silently and restarts RustCraft. Use --no-update to skip the startup check,
 --check-update to test for updates from a terminal, or --update-feed <url> for a custom feed.
 
-Vanilla assets are NOT bundled. RustCraft reads textures, models, language and HUD sprites
-from an official Minecraft 1.21.1 client jar. It searches, in order:
+First run (built-in launcher/setup): Minecraft does NOT need to be installed. RustCraft reads
+textures, models, language files and HUD sprites from the official Minecraft: Java Edition
+1.21.1 client jar. When no jar is found, RustCraft opens a setup screen with a
+"Download Minecraft 1.21.1" button: it fetches the official client jar (~26 MB) directly from
+Mojang's public download servers, shows progress, verifies Mojang's SHA-1 and caches it at
+%APPDATA%\RustCraft\RustCraft\data\assets\minecraft-client.jar. Later launches reuse it.
+No Mojang assets are bundled or redistributed. You can also fetch it without opening a window:
+  RustCraft.exe --download-assets
 
+Existing jars are detected automatically, in this order:
   1. --client-jar <path> argument
   2. RUSTCRAFT_MC_JAR environment variable (legacy FERRITE_MC_JAR also works)
-  3. assets\minecraft-client.jar next to RustCraft.exe
-  4. ..\assets\minecraft-client.jar (the project assets folder when run from dist\)
-  5. %USERPROFILE%\.gradle\caches\fabric-loom\1.21.1\minecraft-client.jar
-  6. %APPDATA%\.minecraft\versions\1.21.1\1.21.1.jar
+  3. <data dir>\assets\minecraft-client.jar (the jar downloaded by the built-in setup)
+  4. assets\minecraft-client.jar in the working directory
+  5. assets\minecraft-client.jar next to RustCraft.exe (or one folder up)
+  6. %USERPROFILE%\.gradle\caches\fabric-loom\1.21.1\minecraft-client.jar
+  7. %APPDATA%\.minecraft\versions\1.21.1\1.21.1.jar
 
-If none exists, run the bundled scripts\setup.ps1 (in the install folder) from PowerShell, or
-pass --client-jar.
 Examples:
   RustCraft.exe
+  RustCraft.exe --download-assets
   RustCraft.exe --connect 127.0.0.1:25565 --username RustCraft
   RustCraft.exe --world "My World"
   RustCraft.exe --client-jar "C:\path\to\1.21.1.jar" --debug

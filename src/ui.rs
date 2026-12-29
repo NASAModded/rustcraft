@@ -3455,6 +3455,7 @@ fn draw_about_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Game, da
                         "--check-update    check for a newer release and exit",
                         "--no-update       skip the startup update check",
                         "--world <NAME>    open a singleplayer world",
+                        "--download-assets fetch the 1.21.1 client jar from Mojang",
                         "--client-jar <P>  use a specific 1.21.1 client jar",
                     ] {
                         ui.label(RichText::new(l).size(11.5).color(COL_MUTED).monospace());

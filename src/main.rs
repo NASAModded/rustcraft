@@ -2,6 +2,7 @@
 mod app;
 mod audio;
 mod game;
+mod launcher;
 mod local;
 mod math;
 mod mc;
@@ -24,7 +25,7 @@ pub fn env_var(name: &str) -> Option<String> {
         .or_else(|| std::env::var(format!("FERRITE_{name}")).ok())
 }
 
-fn find_client_jar(explicit: Option<&str>) -> Option<PathBuf> {
+fn find_client_jar(explicit: Option<&str>, data_dir: Option<&std::path::Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         let pb = PathBuf::from(p);
         if pb.is_file() {
@@ -37,7 +38,12 @@ fn find_client_jar(explicit: Option<&str>) -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("assets/minecraft-client.jar")];
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Jar downloaded by the built-in launcher/setup screen (cached in the data directory).
+    if let Some(dd) = data_dir {
+        candidates.push(launcher::client_jar_path(dd));
+    }
+    candidates.push(PathBuf::from("assets/minecraft-client.jar"));
     // also relative to the executable's folder (for dist packaging)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -61,9 +67,9 @@ fn print_help() {
     println!(
         "RustCraft - a native Rust client for Minecraft: Java Edition 1.21.1\n\n\
 USAGE:\n  rustcraft [OPTIONS]\n\n\
-OPTIONS:\n  --client-jar <PATH>     Path to a vanilla 1.21.1 client jar (assets are read from it)\n  --data-dir <PATH>       Where settings and servers.json are stored\n  --username <NAME>       Offline-mode username (default: RustCraft)\n  --connect <HOST:PORT>   Join a server immediately after startup\n  --world <NAME>          Open (or create) a singleplayer world and play it\n  --width <PX> --height <PX>  Initial window size (default 1280x800)\n  --debug                 Open with the detailed F3 optimizer overlay\n  --perf                  Open the Performance tab once in-game\n  --quit-after <SECONDS>  Exit automatically (useful for smoke tests)\n  --ping <HOST:PORT>      Print a server-list ping and exit\n  --probe <HOST:PORT>     Log in, dump packet statistics for 6s, and exit\n  --probe-game <HOST:PORT> Run the full client logic for 9s without a window\n  --assets-test           Verify the client jar / texture atlas / model baker\n  --check-update          Check GitHub for a newer RustCraft release and exit\n  --no-update             Skip the automatic update check for this launch\n  --update-feed <URL>     Override the release feed URL (testing)\n  -h, --help              Show this help\n\n\
+OPTIONS:\n  --client-jar <PATH>     Path to a vanilla 1.21.1 client jar (assets are read from it)\n  --data-dir <PATH>       Where settings and servers.json are stored\n  --username <NAME>       Offline-mode username (default: RustCraft)\n  --connect <HOST:PORT>   Join a server immediately after startup\n  --world <NAME>          Open (or create) a singleplayer world and play it\n  --width <PX> --height <PX>  Initial window size (default 1280x800)\n  --debug                 Open with the detailed F3 optimizer overlay\n  --perf                  Open the Performance tab once in-game\n  --quit-after <SECONDS>  Exit automatically (useful for smoke tests)\n  --ping <HOST:PORT>      Print a server-list ping and exit\n  --probe <HOST:PORT>     Log in, dump packet statistics for 6s, and exit\n  --probe-game <HOST:PORT> Run the full client logic for 9s without a window\n  --assets-test           Verify the client jar / texture atlas / model baker\n  --download-assets       Download the official Minecraft 1.21.1 client jar from Mojang and exit\n  --check-update          Check GitHub for a newer RustCraft release and exit\n  --no-update             Skip the automatic update check for this launch\n  --update-feed <URL>     Override the release feed URL (testing)\n  -h, --help              Show this help\n\n\
 ONLINE-MODE SERVERS:\n  Set RUSTCRAFT_ACCESS_TOKEN and RUSTCRAFT_UUID (32 hex chars, no dashes) in the environment.\n\n\
-VANILLA ASSETS:\n  RustCraft reads textures, models, language files and HUD sprites from your own\n  Minecraft 1.21.1 client jar. Run scripts/setup.ps1 to download it, or pass --client-jar."
+VANILLA ASSETS:\n  RustCraft reads textures, models, language files and HUD sprites from the official\n  Minecraft 1.21.1 client jar. If no jar is installed, the built-in setup screen offers to\n  download it from Mojang automatically. --download-assets fetches it without opening the\n  app, and --client-jar <PATH> uses an existing jar."
     );
 }
 
@@ -98,6 +104,8 @@ fn main() {
         quit_after: None,
     };
     let mut check_update = false;
+    let mut assets_test_flag = false;
+    let mut download_assets = false;
     let mut i = 1;
     // Early non-GUI helpers first
     while i < args.len() {
@@ -177,8 +185,12 @@ fn main() {
                 return;
             }
             "--assets-test" => {
-                assets_test(cli.jar.as_deref());
-                return;
+                assets_test_flag = true;
+                i += 1;
+            }
+            "--download-assets" => {
+                download_assets = true;
+                i += 1;
             }
             other => {
                 eprintln!("unknown argument: {other} (try --help)");
@@ -187,10 +199,16 @@ fn main() {
         }
     }
 
+    let data_dir = cli.data_dir.clone().map(PathBuf::from).unwrap_or_else(ui::data_dir);
     if check_update {
         std::process::exit(update::cli_check());
     }
-    let data_dir = cli.data_dir.clone().map(PathBuf::from).unwrap_or_else(ui::data_dir);
+    if download_assets {
+        std::process::exit(launcher::cli_download(&data_dir));
+    }
+    if assets_test_flag {
+        std::process::exit(assets_test(cli.jar.as_deref(), &data_dir));
+    }
     let registry = match world::registry::Registry::load() {
         Ok(r) => Arc::new(r),
         Err(e) => {
@@ -198,19 +216,25 @@ fn main() {
             return;
         }
     };
-    let jar = match find_client_jar(cli.jar.as_deref()) {
-        Some(p) => p,
-        None => {
-            eprintln!("Minecraft 1.21.1 client jar not found.\nRun scripts/setup.ps1 (PowerShell) to download the official client jar into assets/, or pass --client-jar <path>.\nLooked in: assets/minecraft-client.jar, RUSTCRAFT_MC_JAR, the Gradle loom cache, and %APPDATA%\\.minecraft\\versions\\1.21.1\\.\nNote: RustCraft reads vanilla textures/models/lang from your own client jar; no Mojang assets are bundled.");
-            return;
+    // Locate an installed 1.21.1 client jar. When none is found (or it cannot be read), start
+    // the GUI in setup/launcher mode so the user can download the official jar from Mojang.
+    let mut setup_error: Option<String> = None;
+    let assets: Option<Arc<world::assets::Assets>> = match find_client_jar(cli.jar.as_deref(), Some(&data_dir)) {
+        Some(jar) => {
+            eprintln!("Loading vanilla 1.21.1 assets from {}", jar.display());
+            match world::assets::Assets::load(&jar, &registry) {
+                Ok(a) => Some(Arc::new(a)),
+                Err(e) => {
+                    let msg = format!("Could not read vanilla assets from {}: {e:#}", jar.display());
+                    eprintln!("{msg}");
+                    setup_error = Some(msg);
+                    None
+                }
+            }
         }
-    };
-    eprintln!("Loading vanilla 1.21.1 assets from {}", jar.display());
-    let assets = match world::assets::Assets::load(&jar, &registry) {
-        Ok(a) => Arc::new(a),
-        Err(e) => {
-            eprintln!("failed to load vanilla assets from {}: {e:#}", jar.display());
-            return;
+        None => {
+            eprintln!("Minecraft 1.21.1 client jar not found - opening the built-in setup screen to download it from Mojang.");
+            None
         }
     };
     let mut settings = ui::load_settings(&data_dir).unwrap_or_default();
@@ -228,6 +252,7 @@ fn main() {
         open_perf: cli.perf,
         no_update_check: cli.no_update,
         quit_after: cli.quit_after,
+        setup_error,
     };
     let app = app::App::new(registry, assets, settings, data_dir, opts);
     app::run(app);
@@ -274,10 +299,10 @@ fn probe_game(args: &[String], i: usize, explicit_jar: Option<&str>) {
     let address = args.get(i + 1).cloned().unwrap_or_else(|| "127.0.0.1:25565".into());
     let username = args.get(i + 2).cloned().or_else(|| env_var("USERNAME")).unwrap_or_else(|| "RustCraft".into());
     let reg = Arc::new(world::registry::Registry::load().expect("registry"));
-    let jar = match find_client_jar(explicit_jar) {
+    let jar = match find_client_jar(explicit_jar, None) {
         Some(p) => p,
         None => {
-            eprintln!("client jar not found");
+            eprintln!("client jar not found (run --download-assets or pass --client-jar <path>)");
             return;
         }
     };
@@ -327,19 +352,19 @@ fn probe_game(args: &[String], i: usize, explicit_jar: Option<&str>) {
     game.disconnect_silent();
 }
 
-fn assets_test(explicit_jar: Option<&str>) {
+fn assets_test(explicit_jar: Option<&str>, data_dir: &std::path::Path) -> i32 {
     let reg = match world::registry::Registry::load() {
         Ok(r) => Arc::new(r),
         Err(e) => {
             eprintln!("registry: {e:#}");
-            return;
+            return 1;
         }
     };
-    let jar = match find_client_jar(explicit_jar) {
+    let jar = match find_client_jar(explicit_jar, Some(data_dir)) {
         Some(p) => p,
         None => {
-            eprintln!("client jar not found");
-            return;
+            eprintln!("client jar not found (run --download-assets or pass --client-jar <path>)");
+            return 1;
         }
     };
     let t = std::time::Instant::now();
@@ -347,7 +372,7 @@ fn assets_test(explicit_jar: Option<&str>) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("assets: {e:#}");
-            return;
+            return 1;
         }
     };
     println!("assets loaded in {:?}: {} texture tiles, {} blockstates, {} models, {}", t.elapsed(), assets.layer_paths.len(), assets.blockstates.len(), assets.models.len(), jar.display());
@@ -360,6 +385,7 @@ fn assets_test(explicit_jar: Option<&str>) {
             }
         }
     }
+    0
 }
 
 use std::time::Instant;
