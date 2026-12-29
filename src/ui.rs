@@ -226,6 +226,10 @@ pub struct BookViewState {
 pub struct UiState {
     pub screen: Screen,
     pub menu_tab: MenuTab,
+    /// True when the scene runs on an integrated GPU (low-end server profile).
+    pub integrated_gpu: bool,
+    /// Set by the menu's "Launcher" button; App opens the permanent launcher next frame.
+    pub open_launcher_request: bool,
     pub worlds: Vec<crate::local::WorldEntry>,
     pub new_world_name: String,
     pub new_world_seed: String,
@@ -302,6 +306,8 @@ impl UiState {
         let mut st = Self {
             screen: Screen::Menu,
             menu_tab: MenuTab::Multiplayer,
+            integrated_gpu: false,
+            open_launcher_request: false,
             worlds: crate::local::list_worlds(data_dir),
             new_world_name: "New World".into(),
             new_world_seed: String::new(),
@@ -850,8 +856,11 @@ pub fn draw(
 }
 
 /// Starts booting a singleplayer world (background download/boot of the local vanilla server).
-pub fn launch_local_world(state: &mut UiState, data_dir: &std::path::Path, world: crate::local::WorldEntry) {
-    let (rx, slot) = crate::local::launch_world_async(data_dir.to_path_buf(), world);
+pub fn launch_local_world(state: &mut UiState, data_dir: &std::path::Path, world: crate::local::WorldEntry, view_distance: i32) {
+    // Low-end machines (integrated GPU / few cores) get a lighter local server profile so the
+    // vanilla server keeps 20 TPS: animals stop stuttering and hit registration stays snappy.
+    let (view, sim) = crate::local::local_server_profile(view_distance, state.integrated_gpu);
+    let (rx, slot) = crate::local::launch_world_async(data_dir.to_path_buf(), world, view, sim);
     state.local_rx = Some(rx);
     state.local_server = Some(slot);
     state.local_status = "Preparing local world...".into();
@@ -900,6 +909,19 @@ fn draw_menu(ctx: &egui::Context, state: &mut UiState, game: &mut Game, data_dir
                 pill(ui, "1.21.1  -  PROTOCOL 767", COL_LIME);
                 if !state.gpu_name.is_empty() {
                     pill(ui, &state.gpu_name.clone(), COL_MUTED);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("  Launcher  ").size(12.0).strong().color(COL_TEXT))
+                            .fill(COL_PANEL_2)
+                            .stroke(Stroke::new(1.0, COL_BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(84.0, 26.0)),
+                    )
+                    .on_hover_text("Version dropdown, install / reinstall 1.21.1, worlds and Java status")
+                    .clicked()
+                {
+                    state.open_launcher_request = true;
                 }
                 if ui
                     .add(
@@ -1018,7 +1040,7 @@ fn draw_auth_modal(ctx: &egui::Context, state: &mut UiState) {
 }
 
 fn draw_singleplayer_body(ui: &mut egui::Ui, state: &mut UiState, game: &mut Game, data_dir: &PathBuf) {
-    let _ = game;
+    let view_distance = game.settings.base_render_distance;
     if state.local_rx.is_some() {
         Frame::NONE
             .fill(Color32::from_rgb(14, 16, 22))
@@ -1125,12 +1147,15 @@ fn draw_singleplayer_body(ui: &mut egui::Ui, state: &mut UiState, game: &mut Gam
             });
     }
     if let Some(w) = delete {
-        let _ = crate::local::delete_world(data_dir, &w);
+        match crate::local::delete_world(data_dir, &w) {
+            Ok(()) => state.local_error = None,
+            Err(e) => state.local_error = Some(format!("Could not delete '{}': {e:#}", w.name)),
+        }
         state.delete_confirm = None;
         state.worlds = crate::local::list_worlds(data_dir);
     }
     if let Some(w) = play {
-        launch_local_world(state, data_dir, w);
+        launch_local_world(state, data_dir, w, view_distance);
         return;
     }
 
@@ -1180,7 +1205,7 @@ fn draw_singleplayer_body(ui: &mut egui::Ui, state: &mut UiState, game: &mut Gam
                         Ok(w) => {
                             state.new_world_seed.clear();
                             state.worlds = crate::local::list_worlds(data_dir);
-                            launch_local_world(state, data_dir, w);
+                            launch_local_world(state, data_dir, w, view_distance);
                         }
                         Err(e) => state.local_error = Some(format!("{e:#}")),
                     }
@@ -1188,7 +1213,7 @@ fn draw_singleplayer_body(ui: &mut egui::Ui, state: &mut UiState, game: &mut Gam
             });
         });
     ui.add_space(3.0);
-    ui.label(RichText::new("Worlds are saved under <data dir>/saves/. Requires a Java 21 runtime; the vanilla 1.21.1 server jar (~50 MB) is downloaded once from Mojang's public servers.").size(11.0).color(COL_DIM));
+    ui.label(RichText::new("Worlds are saved under <data dir>/saves/. Runs the official vanilla 1.21.1 server locally; needs Java 21 (RustCraft-Setup bundles a Java 21 runtime when none is installed) and the server jar (~50 MB) downloads on first play. Low-end machines automatically use a lighter view/simulation radius.").size(11.0).color(COL_DIM));
 }
 
 fn draw_server_panel(outer: &mut egui::Ui, state: &mut UiState, game: &mut Game, data_dir: &PathBuf) {

@@ -6,7 +6,7 @@
 ; After a successful (silent) install the [Run] entry starts the new version.
 
 #ifndef AppVersion
-  #define AppVersion "0.5.0"
+  #define AppVersion "0.6.0"
 #endif
 #define AppName "RustCraft"
 #define AppPublisher "NASAModded"
@@ -63,6 +63,9 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\setup.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "icon.ico"; DestDir: "{app}"; DestName: "RustCraft.ico"; Flags: ignoreversion
+; Bundled Java 21 runtime (needed for singleplayer's local vanilla server). Extracted only when
+; no Java 21+ is found on PATH, so machines that already have Java 21 keep the small footprint.
+Source: "..\build\jre\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: NeedsBundledJava
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\RustCraft.ico"
@@ -72,6 +75,24 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename:
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall; Check: ShouldLaunchApp
 
 [Code]
+function HasJava21OnPath(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  { Looks for a Java 21+ `java -version` line on PATH; the findstr regex matches version "21.x"
+    .. version "99.x" (Java 8/11/17 report 1.8 / 11 / 17 and do not match). }
+  Result := False;
+  if Exec(ExpandConstant('{cmd}'),
+    '/C java -version 2>&1 | findstr /R /C:"version \"2[1-9]\." /C:"version \"[3-9][0-9]\." >NUL',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := (ResultCode = 0);
+end;
+
+function NeedsBundledJava(): Boolean;
+begin
+  Result := not HasJava21OnPath();
+end;
+
 function ShouldLaunchApp(): Boolean;
 begin
   { The auto-updater and manual installs launch RustCraft after setup; /NORUN=1 is used

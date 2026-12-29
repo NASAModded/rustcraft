@@ -7,3 +7,4 @@
 /dist/*.exe
 /dist/SHA256SUMS.txt
 /dist/RustCraft-Setup*.exe
+/build

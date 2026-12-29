@@ -5,17 +5,20 @@
 RustCraft is a real Minecraft client, not a lookalike voxel game. It speaks the Minecraft Java Edition
 protocol, logs into real servers (offline-mode and online-mode), decodes their chunk and light packets,
 and renders the world with the official vanilla block models, textures, HUD sprites, sounds and item icons
-from the official Minecraft: Java Edition 1.21.1 client jar. No Minecraft installation is required: on first
-launch RustCraft's built-in setup screen downloads the official 1.21.1 client jar straight from Mojang (with
-progress and SHA-1 verification) and caches it in its data folder. The rendering, networking, world storage,
+from the official Minecraft: Java Edition 1.21.1 client jar. No Minecraft installation is required: RustCraft
+opens a **permanent launcher** (also available any time from the **Launcher** button in the main menu) with a
+version dropdown, a one-click **Install / Reinstall Minecraft 1.21.1** downloader that fetches the official client
+jar straight from Mojang (progress + SHA-1 verification) and caches it in its data folder, world management
+(play / delete) and Java 21 status. The Windows installer bundles a Java 21 runtime that it extracts only when no
+Java 21 is installed, so singleplayer works out of the box. The rendering, networking, world storage,
 physics, audio and mesh pipeline are all native Rust (`wgpu` + `winit` + `cpal`), so the optimizations live
 inside the client rather than being bolted on after the fact.
 
 **Download:** grab the latest `RustCraft-Setup-<version>.exe` from [GitHub Releases](https://github.com/NASAModded/rustcraft/releases) and run it - per-user install, Start Menu and optional desktop shortcuts, an uninstaller, and built-in automatic updates. Source, releases and issue tracking live at [github.com/NASAModded/rustcraft](https://github.com/NASAModded/rustcraft).
 
-| First-run setup (built-in 1.21.1 downloader) | Download progress (SHA-1 verified) |
+| Permanent launcher (files, Java runtime, worlds) | Installing 1.21.1 (SHA-1 verified) |
 | --- | --- |
-| ![Setup](docs/setup.png) | ![Download](docs/setup-download.png) |
+| ![Launcher](docs/setup.png) | ![Installing](docs/setup-download.png) |
 
 | Settings: Account, username (16-character limit) | Settings: rebindable controls |
 | --- | --- |
@@ -288,12 +291,20 @@ inside the client rather than being bolted on after the fact.
   post-processing path (Graphics & HUD → Advanced Lighting).
 
 ### Singleplayer worlds
-- The main menu has a **SINGLEPLAYER** tab: create a world (name, optional seed, Survival or Creative), play, or delete it.
-  Worlds are stored under `<data dir>/saves/<slug>/` with `world.json` metadata next to the vanilla world folder.
+- The permanent **Launcher** and the main menu's **SINGLEPLAYER** tab both list your worlds: create one (name, optional
+  seed, Survival or Creative), play it, or **delete** it (with an inline Confirm/Cancel step). Worlds are stored under
+  `<data dir>/saves/<slug>/` with `world.json` metadata next to the vanilla world folder; deleting removes the whole
+  folder (read-only leftovers are cleared and the delete is refused for invalid folder names).
 - Playing a world starts the official vanilla 1.21.1 server jar locally on `127.0.0.1` on a free port with that world
   folder and joins it through the normal protocol — the same idea as the vanilla client's integrated server, without
   bundling any Mojang code. The server jar (~50 MB) is downloaded once from Mojang's public version manifest and cached
-  in `<data dir>/versions/1.21.1/server.jar`; a **Java 21 runtime** is required and checked before launch.
+  in `<data dir>/versions/1.21.1/server.jar`.
+- **Java 21:** RustCraft looks for a bundled runtime next to `RustCraft.exe` (`runtime\bin\java.exe`, installed by
+  RustCraft-Setup when no Java 21 was found at install time), then `RUSTCRAFT_JAVA`, a runtime under
+  `<data dir>\runtime\java21`, `java` on `PATH` and common JDK/JRE install folders; the launcher shows which one is in
+  use. The server runs with G1GC pause tuning and the launcher picks a lighter local-server profile on low-end
+  machines (integrated GPU or ≤ 4 logical cores: view distance capped at 8, simulation distance 4) so animals and mobs
+  keep ticking smoothly.
 - The game shows live launch progress (checking Java, downloading, starting the server, loading the world) and connects
   automatically when the server answers. Leaving the world (Disconnect, closing the window) saves and stops the local
   server cleanly; if RustCraft was killed, the next launch reaps the stale server process from `server.pid`.
@@ -401,6 +412,7 @@ RustCraft's optimizer is not a wrapper around another launcher — every feature
 | **Optional HDR pipeline** | The default scene target is 8-bit sRGB (`Rgba8UnormSrgb`), so the default blit only reads 4 bytes/pixel and the optional bloom/shadow passes are never encoded. Advanced Lighting switches the target to linear `Rgba16Float`, uses the vanilla-faithful light model (fixed face shading, sky/block lightmap curves, warm torches, twilight palette), and adds a depth-only sun shadow pass (2048², or 1024² on integrated GPUs; nearby chunks only, disabled below ~2° sun elevation), a soft shadowed sun kicker, quarter-resolution bloom (two blur iterations, one on integrated GPUs; subtle strength, output stays vanilla-coloured) and a shoulder tonemap in the blit with no colour grade. Both optional features default to off. |
 | **Optimizer modes** | Quality, Balanced and Performance presets on the main menu and in-game. |
 | **Live telemetry** | Responsive FPS (last ~0.35 s window, so the HUD reading reacts right away; the debug overlay also shows the long-window average), average/p99 frame time, mesh timings, per-frame visible/culled chunks, draw calls, triangle split (opaque/cutout/water/players), GPU mesh memory and an optimizer action log. |
+| **Mob-heavy scenes & hit registration** | Entity animation state machines and the metadata pre-pass run at 20 Hz in the game-tick loop instead of every rendered frame (only lightweight age/walk blending is per-frame), the look/entity raycast is refreshed before clicks are handled (no one-frame targeting lag), fresh clicks always attack immediately without waiting for the repeat cooldown, and the local vanilla server uses G1GC pause tuning plus a lighter view/simulation profile on integrated-GPU / ≤ 4-thread machines (simulation distance 4). |
 
 Measured locally while developing (RTX 3060, Ryzen 5 5600, Windows 11, 1280×800 window, render distance 10, vanilla
 1.21.1 server): ~180 FPS average, ~5.6 ms frame time, 300+ stored chunks, 100–130 visible chunks per frame, 6–8
@@ -413,19 +425,27 @@ values on your machine.
 
 ```powershell
 # Build and run (Release build strongly recommended). No jar needs to be installed beforehand:
-# on first launch RustCraft opens its setup/launcher screen and can download the official
+# on first launch RustCraft opens its permanent launcher and can download the official
 # Minecraft: Java Edition 1.21.1 client jar from Mojang directly.
 cargo run --release
 ```
 
-- **Built-in first-run setup (launcher):** when no Minecraft 1.21.1 client jar is found, RustCraft opens a
-  launcher-style setup screen with a **Download Minecraft 1.21.1** button. It fetches the official client jar
-  (~26 MB) from Mojang's public version manifest (`piston-meta.mojang.com` → version file → `piston-data.mojang.com`),
-  shows live progress, verifies the file against Mojang's SHA-1 and caches it at
-  `<data dir>\assets\minecraft-client.jar` (default `%APPDATA%\RustCraft\RustCraft\data\assets\minecraft-client.jar`).
-  RustCraft then loads the vanilla textures/models/language files and opens the main menu; later launches reuse the
-  cached jar and skip setup. If a download or asset load fails, the setup screen shows the error and a **Retry
-  download** button.
+- **Permanent built-in launcher:** RustCraft always opens on its launcher screen (unless started with `--connect` /
+  `--world`), and the main menu's **Launcher** button reopens it any time. It has a **version dropdown** (currently
+  **Minecraft 1.21.1**, protocol 767, the only supported version; future versions appear in the same list), a big
+  **Launch RustCraft / Install 1.21.1 & Launch** button, the 1.21.1 files card with **Install / Reinstall 1.21.1**,
+  Java 21 runtime status, and your worlds list with **Play** and **Delete** (Confirm/Cancel).
+  - **Install / Launch:** when no client jar is present, Install downloads the official client jar (~26 MB) from
+    Mojang's public version manifest (`piston-meta.mojang.com` → version file → `piston-data.mojang.com`), shows live
+    progress, verifies SHA-1 and caches it at `<data dir>\assets\minecraft-client.jar` (default
+    `%APPDATA%\RustCraft\RustCraft\data\assets\minecraft-client.jar`), then loads the vanilla assets. Launching with
+    the jar already installed loads it and opens the main menu; later launches reuse the cached jar.
+  - **Reinstall 1.21.1:** deletes the cached client jar and singleplayer server jar and downloads fresh, SHA-1
+    verified copies (the server jar is best-effort; singleplayer retries it on demand). Use it to repair a corrupt or
+    partially downloaded install; progress and errors are shown inline.
+- **Bundled Java 21:** the Windows installer includes a compact Java 21 runtime (built with `jlink`, ~59 MB
+  extracted) and extracts it to `<install dir>\runtime` only when no Java 21+ is found on `PATH`, so machines that
+  already have Java 21 keep the small footprint. Singleplayer finds the bundled runtime automatically.
 - **Headless download:** `RustCraft.exe --download-assets` fetches and verifies the jar (into `<data dir>\assets`, or
   `--data-dir <path>`) without opening a window - handy for scripts and CI.
 - **Existing jars still work:** an explicit `--client-jar <path>`, `RUSTCRAFT_MC_JAR`,
@@ -436,17 +456,21 @@ cargo run --release
   from Mojang's servers at your request. You still need your own copy of Minecraft for any server that requires a
   legitimate account.
 
-On Linux/macOS, build the same crate; the built-in setup screen / `--download-assets` work there too, or point
-`--client-jar` at a 1.21.1 client jar. (Development and testing so far were done on Windows.)
+On Linux/macOS, build the same crate; the built-in launcher / `--download-assets` work there too, or point
+`--client-jar` at a 1.21.1 client jar. (Development and testing so far were done on Windows; the bundled
+Java 21 runtime in the installer is Windows-only.)
 
 ### Connecting
 
-- The server list opens first. **Local Test Server** (`127.0.0.1:25565`) and **Hypixel** are pre-filled; add,
-  delete, double-click or use Direct Connect.
-- Launch straight into a server with `cargo run --release -- --connect 127.0.0.1:25565 --username RustCraft`.
-- **Singleplayer:** open the **SINGLEPLAYER** tab, create a world and press **Create & Play** (or click **Play** on an
-  existing one), or run `cargo run --release -- --world "My World"`. Requires Java 21 on `PATH`; the vanilla server jar
-  is downloaded on first use. You can also start an offline-mode server yourself and connect with `--connect`.
+- The server list opens after pressing **LAUNCH RUSTCRAFT** in the launcher. **Local Test Server**
+  (`127.0.0.1:25565`) and **Hypixel** are pre-filled; add, delete, double-click or use Direct Connect.
+- Launch straight into a server with `cargo run --release -- --connect 127.0.0.1:25565 --username RustCraft`
+  (skips the launcher).
+- **Singleplayer:** open the **SINGLEPLAYER** tab (or use the Play button on the launcher's world list), create a world
+  and press **Create & Play** (or click **Play** on an existing one), or run `cargo run --release -- --world "My World"`.
+  The installer bundles Java 21 when no Java 21 is installed (a system Java 21 or `RUSTCRAFT_JAVA` also works); the
+  vanilla server jar is downloaded on first use. You can also start an offline-mode server yourself and connect with
+  `--connect`.
 - **Online-mode servers:** click **Sign in with Microsoft** in the Play panel, open `https://www.microsoft.com/link`
   and enter the one-time code shown in RustCraft. After approval the account name replaces the username and the session
   token is used for future joins (saved in `account.json`; tokens last about a day, sign in again when expired).
@@ -466,9 +490,11 @@ On Linux/macOS, build the same crate; the built-in setup screen / `--download-as
 - **Installer:** `RustCraft-Setup-<version>.exe` is built with Inno Setup from `installer/rustcraft.iss`. It installs
   per-user into `%LOCALAPPDATA%\Programs\RustCraft` (no admin prompt), creates a Start Menu shortcut and an optional
   desktop shortcut, registers an uninstaller in Windows Settings → Apps, and bundles `RustCraft.exe`, `README.txt`,
-  `RustCraft.ico` and `scripts\setup.ps1`. Settings, worlds, accounts and resource packs stay in the data folder
-  (`%APPDATA%\RustCraft\RustCraft\data` by default) and are never touched by updates. Vanilla assets are still not
-  redistributed: on first launch the built-in setup screen downloads the official 1.21.1 client jar from Mojang
+  `RustCraft.ico` and `scripts\setup.ps1`. It also carries a compact **Java 21 runtime** (built by
+  `scripts\build_runtime.ps1` with JDK 21's `jlink`) that is extracted to `runtime\` only when no Java 21+ is found
+  on `PATH`, so singleplayer works on machines without Java. Settings, worlds, accounts and resource packs stay in the
+  data folder (`%APPDATA%\RustCraft\RustCraft\data` by default) and are never touched by updates. Vanilla assets are
+  still not redistributed: the built-in launcher downloads the official 1.21.1 client jar from Mojang on demand
   (SHA-1 verified, cached under the data folder); existing jars (`%APPDATA%\.minecraft\versions\1.21.1\1.21.1.jar`,
   `assets\minecraft-client.jar` next to the exe, `--client-jar <path>`) are detected automatically. `RustCraft.exe
   --download-assets` performs the download headlessly.
@@ -540,8 +566,8 @@ are used everywhere, including inventory/container shortcuts (hotbar slots, drop
 ```
 src/
   main.rs              CLI, jar discovery (data-dir cache, --client-jar, env, .minecraft), diagnostics
-  app.rs               winit ApplicationHandler, pointer capture, input, egui/wgpu frame loop, setup-mode handoff
-  launcher.rs          first-run setup / launcher: downloads the official 1.21.1 client jar from Mojang (progress, SHA-1), setup screen
+  app.rs               winit ApplicationHandler, pointer capture, input, egui/wgpu frame loop, launcher handoff
+  launcher.rs          permanent launcher: version dropdown, Install / Reinstall 1.21.1 (official client + server jars, SHA-1), Java 21 status, worlds list with Play/Delete, first-run setup
   audio.rs             sound event table, asset-index/object downloader with CDN + mirror fallback and SHA-1 verification, block sound-type mapping, Vorbis decode, mixer, synth fallback
   ui.rs                server list, Microsoft sign-in modal, HUD, boss bars, scoreboard, titles, chat,
                        survival/creative inventory, sign editor, book editor/viewer, Settings (Performance,
@@ -554,7 +580,7 @@ src/
   game.rs              protocol play-state handling, world/GPU queue, physics, entities/equipment/particles,
                        resource-pack pipeline, remote players, skins, scoreboard/titles/boss bars, sounds, raycast,
                        combat/actions, camera modes, chat
-  local.rs             singleplayer worlds: world list/metadata, server jar download, local server process
+  local.rs             singleplayer worlds: world list/metadata, robust world deletion, local-server profile (low-end tuning), Java 21 runtime discovery (bundled/system), server jar download, local server process with G1GC flags
   perf.rs              settings, optimizer modes, frame-time stats, adaptive resolution / render distance
   hybrid.rs            CPU topology detection (Intel P/E cores, physical cores) + worker placement / pinning helpers
   simd.rs              runtime x86-64 AVX2/FMA/BMI2 dispatch for the mesher, chunk unpacking and light engine
@@ -595,9 +621,10 @@ resources/
   entity_types.json    official 1.21.1 entity-type registry id -> name table
   particle_types.json  official 1.21.1 particle-type registry id -> name table
 scripts/setup.ps1      optional PowerShell helper that fetches/verifies a 1.21.1 client jar (the app can download it itself)
-scripts/build_installer.ps1  builds the Inno Setup installer + SHA256SUMS.txt into dist/
+scripts/build_installer.ps1  builds the bundled Java 21 runtime, the Inno Setup installer + SHA256SUMS.txt into dist/
+scripts/build_runtime.ps1    builds the compact Java 21 runtime (jlink) that the installer bundles when no Java 21 is installed
 scripts/pack_vanilla_models.js  packs the vanilla entity model dump into src/render/vanilla_models.bin
-installer/rustcraft.iss  Inno Setup script (per-user install, shortcuts, uninstaller)
+installer/rustcraft.iss  Inno Setup script (per-user install, shortcuts, uninstaller, conditional bundled Java 21)
 installer/icon.ico     RustCraft app/shortcut/installer icon
 docs/                  screenshots used in this README
 ```
@@ -608,7 +635,7 @@ Block states, block metadata and item IDs in `resources/registry.json`, and the 
 geometry in `src/render/vanilla_models.bin` (part pivots, rotations, cuboid quads and UVs) was extracted from the
 1.21.1 client's own entity model definitions so mobs match vanilla 1:1; it contains geometry/UV data only. All textures,
 block model JSON, language strings and HUD sprites are read from the official 1.21.1 client jar at runtime (downloaded
-from Mojang by the built-in setup screen or `--download-assets`, or supplied via `--client-jar`); sounds are fetched
+from Mojang by the built-in launcher or `--download-assets`, or supplied via `--client-jar`); sounds are fetched
 from Mojang's asset CDN on demand. No Mojang assets or code are redistributed with RustCraft.
 
 ---
@@ -632,9 +659,10 @@ sprinting (state machine, FOV boost, dust particles, server sync), offhand swap/
 sky/block relighting on block edits, local dropped-item physics, continuous mining swing, improved water shading,
 optional Perlin-Worley volumetric clouds and an optional shader-style lighting path (vanilla-faithful light model,
 2048² PCF sun shadow map with soft sun shadows, HDR sky/fog, subtle bloom, shoulder tonemap), a Windows setup
-installer with GitHub Releases auto-updates,
-a built-in first-run launcher/setup screen that downloads the official Minecraft 1.21.1 client jar from Mojang
-(progress, SHA-1 check, cached in the data folder; `--download-assets` for headless use),
+installer with a bundled Java 21 runtime and GitHub Releases auto-updates,
+a permanent launcher (version dropdown, Install / Reinstall 1.21.1, Java status, worlds with Play/Delete) that
+downloads the official Minecraft 1.21.1 client jar from Mojang (progress, SHA-1 check, cached in the data folder;
+`--download-assets` for headless use),
 third-person camera with
 your own armored body, dropped items and projectiles,
 **every mob type in 1.21.1 rendered with its exact vanilla model geometry and textures** (humanoids, villagers/illagers
@@ -748,10 +776,14 @@ cartography, smithing, stonecutter, loom, villager trading, beacon, lectern, hor
   not applied anywhere yet); third-person held items still use computed hand anchors rather than being parented to
   the animated arm. Third-person camera and your own armored body are shown; capes and elytra are not rendered.
   Block placement is not predicted client-side (the block appears when the server confirms it).
-- **Singleplayer:** needs a Java 21 runtime on `PATH` and downloads the official 1.21.1 server jar once (~50 MB) plus
-  the usual chunk-generation time on the first start of a world. The world is saved when you leave the world normally or
-  close the window; if the process is force-killed the world may lose the last few seconds of unsaved progress (the next
-  launch stops the stale server process). "Open to LAN", world options after creation and datapacks are not exposed in
+- **Singleplayer:** the Windows installer bundles a Java 21 runtime (extracted when no Java 21 is found on `PATH`); a
+  portable exe needs Java 21 installed (or `RUSTCRAFT_JAVA`) for singleplayer. The official 1.21.1 server jar (~50 MB)
+  downloads once on first play plus the usual chunk-generation time on the first start of a world, and runs on localhost
+  (ours ships G1GC tuning and a lighter view/simulation profile on low-end machines, with simulation distance 4-5 vs
+  vanilla's 10). The world is saved when you leave the world normally or close the window; if the process is force-killed
+  the world may lose the last few seconds of unsaved progress (the next launch stops the stale server process). Only
+  Minecraft 1.21.1 is offered in the launcher's version dropdown for now; other versions would need their own registry,
+  protocol and asset wiring. "Open to LAN", world options after creation and datapacks are not exposed in
   the UI (the world folder under `saves/` can be edited or replaced like any vanilla world).
 - First launch with a large render distance can take a few seconds while chunks arrive from the server; the streaming
   scheduler prioritizes near chunks and uploads progressively.

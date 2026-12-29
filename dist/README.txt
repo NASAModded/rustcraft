@@ -1,12 +1,14 @@
 RustCraft - native Minecraft: Java Edition 1.21.1 client
 =======================================================
 
-Run RustCraft from the Start Menu (or RustCraft.exe) to open the server list.
+Run RustCraft from the Start Menu (or RustCraft.exe) to open the permanent launcher screen.
 
 Installing: run RustCraft-Setup-<version>.exe. It installs per-user into
 %LOCALAPPDATA%\Programs\RustCraft (no admin prompt), adds Start Menu and optional desktop
-shortcuts, and registers an uninstaller in Windows Settings > Apps. Settings, worlds and
-accounts live in %APPDATA%\RustCraft\RustCraft\data and are kept across updates.
+shortcuts, and registers an uninstaller in Windows Settings > Apps. If Java 21 is not
+installed, the installer also extracts a bundled Java 21 runtime into the install folder
+(runtime\) for singleplayer. Settings, worlds and accounts live in
+%APPDATA%\RustCraft\RustCraft\data and are kept across updates.
 
 Auto-updates: RustCraft checks github.com/NASAModded/rustcraft Releases on startup and shows an
 update banner on the main menu (Install now / What's new / Later); Esc > About has the full update
@@ -14,12 +16,18 @@ card, release notes and the startup-check switch. Installing an update downloads
 runs it silently and restarts RustCraft. Use --no-update to skip the startup check,
 --check-update to test for updates from a terminal, or --update-feed <url> for a custom feed.
 
-First run (built-in launcher/setup): Minecraft does NOT need to be installed. RustCraft reads
-textures, models, language files and HUD sprites from the official Minecraft: Java Edition
-1.21.1 client jar. When no jar is found, RustCraft opens a setup screen with a
-"Download Minecraft 1.21.1" button: it fetches the official client jar (~26 MB) directly from
-Mojang's public download servers, shows progress, verifies Mojang's SHA-1 and caches it at
-%APPDATA%\RustCraft\RustCraft\data\assets\minecraft-client.jar. Later launches reuse it.
+Permanent launcher: Minecraft does NOT need to be installed. RustCraft reads textures, models,
+language files and HUD sprites from the official Minecraft: Java Edition 1.21.1 client jar.
+The launcher opens on every normal start and can be reopened with the "Launcher" button at the
+top-right of the main menu. It has:
+  - a version dropdown (currently only Minecraft 1.21.1, protocol 767),
+  - a LAUNCH RUSTCRAFT button (or INSTALL 1.21.1 & LAUNCH when the client jar is missing): it
+    fetches the official client jar (~26 MB) from Mojang, shows progress, verifies SHA-1 and
+    caches it at %APPDATA%\RustCraft\RustCraft\data\assets\minecraft-client.jar,
+  - an Install / Reinstall 1.21.1 button: reinstalling deletes the cached 1.21.1 client and
+    singleplayer server jars and downloads fresh SHA-1-verified copies,
+  - Java 21 status (bundled runtime, system Java, or not found),
+  - your worlds list with Play and Delete (Confirm/Cancel).
 No Mojang assets are bundled or redistributed. You can also fetch it without opening a window:
   RustCraft.exe --download-assets
 
@@ -39,10 +47,15 @@ Examples:
   RustCraft.exe --world "My World"
   RustCraft.exe --client-jar "C:\path\to\1.21.1.jar" --debug
 
-Singleplayer: open the SINGLEPLAYER tab in the menu, create a world and press Create & Play
-(or --world <NAME>). Worlds are saved in the data folder under saves\. Singleplayer runs
-the official vanilla 1.21.1 server locally (downloaded once from Mojang, ~50 MB) and
-requires a Java 21 runtime on PATH.
+Singleplayer: open the SINGLEPLAYER tab in the menu (or press Play on a world in the
+launcher), create a world and press Create & Play (or --world <NAME>). Worlds are saved in the
+data folder under saves\ and can be deleted from the launcher or the SINGLEPLAYER tab.
+Singleplayer runs the official vanilla 1.21.1 server locally (downloaded once from Mojang,
+~50 MB). Java 21 is used from the bundled runtime next to RustCraft.exe when installed by the
+setup (only extracted if no Java 21 was present), then RUSTCRAFT_JAVA, data\runtime\java21,
+Java on PATH and common install folders. Low-end machines (integrated GPU or <= 4 threads)
+automatically use a lighter local-server profile (view distance <= 8, simulation distance 4)
+and G1GC pause tuning so animals/mobs stay responsive.
 
 Online-mode servers: click "Sign in with Microsoft" in the Play panel and enter the
 one-time code at https://www.microsoft.com/link, or set RUSTCRAFT_ACCESS_TOKEN and
@@ -59,7 +72,8 @@ nether mobs, warden, wither, ender dragon, vehicles), vanilla renderer scales, m
 variants (cats, wolves, horses, parrots, rabbits, axolotls, frogs, pandas, tropical fish,
 mooshrooms, foxes, shulkers, sheep wool colours, striders, pufferfish sizes, slime sizes),
 vanilla AnimalModel baby transforms, imported vanilla keyframe animations (breeze, armadillo,
-bat, camel, frog, sniffer, warden), the full ender-dragon segment-chain renderer with eye layer,
+bat, camel, frog, sniffer, warden; entity animation state machines run at 20 Hz so mob-heavy
+scenes stay cheap on low-end CPUs), the full ender-dragon segment-chain renderer with eye layer,
 wither side-head tracking / spawn scale / armor swirl, iron-golem cracks & sway, ravager
 attack/stun/roar, sheep grazing, snow-golem pumpkin head, horse eating/angry/tail + saddle
 straps, panda thunderstorm sitting, axolotl swim/play-dead cycles, parrot jukebox PARTY dance,

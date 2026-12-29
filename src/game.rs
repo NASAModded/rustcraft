@@ -3251,13 +3251,16 @@ impl Game {
                 self.network_tick();
                 self.tick_hand_equip();
                 self.tick_entity_interpolation();
+                self.tick_entity_animations(TICK_DT);
                 self.tick_item_entities();
             }
             if steps == 8 {
                 self.tick_accum = 0.0;
             }
-            self.handle_block_actions(dt, paused);
+            // Refresh the look/entity raycast BEFORE handling clicks and mining so hit detection
+            // uses this frame's camera and entity positions (not last frame's).
             self.update_raycast();
+            self.handle_block_actions(dt, paused);
             // smooth time of day
             let target = self.day_time as f32;
             if (target - self.day_time_view).abs() > 30000.0 {
@@ -4129,7 +4132,10 @@ impl Game {
         let entity_target = self.target_entity;
 
         // -------- attacking entities --------
-        if primary && entity_target.is_some() && self.attack_cooldown <= 0.0 {
+        // A fresh click always attacks immediately (no dropped clicks while the repeat gate is
+        // cooling down); holding the button repeats every 0.42 s.
+        let attack_click = self.input.primary_pressed && !ui_blocks_input;
+        if entity_target.is_some() && (attack_click || (primary && self.attack_cooldown <= 0.0)) {
             if let Some(eid) = entity_target {
                 let mut w = Writer::new();
                 w.varint(eid).varint(1).bool(self.player.sneaking);
@@ -6223,10 +6229,8 @@ impl Game {
         Some(crate::render::entities::item_tile_uv(slot))
     }
 
+    /// Lightweight per-frame entity smoothing (age, hurt flash, swing, death and walk cycle).
     fn animate_entities(&mut self, dt: f32) {
-        let dtt = dt * 20.0;
-        self.anim_clock += dtt as f64;
-        let server_ticks = self.anim_clock + self.time_offset;
         for e in self.entities.values_mut() {
             e.age += dt;
             e.hurt = (e.hurt - dt).max(0.0);
@@ -6251,6 +6255,15 @@ impl Game {
                 e.walk_amp = 0.0;
             }
         }
+    }
+
+    /// Heavy per-entity animation state machines and metadata pre-pass. Runs once per 50 ms
+    /// game tick (20 Hz) instead of every rendered frame so mob-heavy scenes stay cheap on
+    /// low-end CPUs.
+    fn tick_entity_animations(&mut self, dt: f32) {
+        let dtt = dt * 20.0;
+        self.anim_clock += dtt as f64;
+        let server_ticks = self.anim_clock + self.time_offset;
 
         // Immutable pre-pass: entity type name, water test and equipment-derived features.
         struct AnimAux {

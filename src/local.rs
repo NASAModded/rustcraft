@@ -123,11 +123,207 @@ pub fn save_world_meta(dir: &Path, entry: &WorldEntry) -> Result<()> {
 }
 
 pub fn delete_world(data_dir: &Path, entry: &WorldEntry) -> Result<()> {
-    let dir = entry.dir(data_dir);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
+    let slug = entry.slug.trim();
+    if slug.is_empty() || slug == "." || slug == ".." || slug.contains('/') || slug.contains('\\') || slug.contains(':') {
+        bail!("refusing to delete a world with an invalid folder name");
     }
+    let dir = data_dir.join("saves").join(slug);
+    if !dir.exists() {
+        return Ok(());
+    }
+    if std::fs::remove_dir_all(&dir).is_ok() {
+        return Ok(());
+    }
+    // Windows can leave read-only files behind (e.g. server-generated locks/logs): clear the
+    // flag on every entry and retry.
+    fn clear_readonly(root: &Path) {
+        let Ok(rd) = std::fs::read_dir(root) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                clear_readonly(&p);
+            }
+            if let Ok(md) = std::fs::metadata(&p) {
+                let mut perms = md.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&p, perms);
+                }
+            }
+        }
+    }
+    clear_readonly(&dir);
+    std::fs::remove_dir_all(&dir).with_context(|| format!("could not delete {}", dir.display()))?;
     Ok(())
+}
+
+/// Picks the local vanilla server's view/simulation distances. Low-end machines (integrated GPU
+/// or <= 4 logical cores) get a smaller view radius and a 4-chunk simulation radius so the
+/// in-process Java server keeps 20 TPS (mobs, animals and hit registration stay responsive).
+pub fn local_server_profile(client_render_distance: i32, integrated_gpu: bool) -> (i32, i32) {
+    let view = client_render_distance.clamp(4, 10);
+    let low_end = integrated_gpu || std::thread::available_parallelism().map(|n| n.get() <= 4).unwrap_or(false);
+    if low_end {
+        (view.min(8), 4)
+    } else {
+        (view, (view / 2).clamp(3, 5).min(view))
+    }
+}
+
+/// A usable Java 21+ runtime for the singleplayer server.
+#[derive(Debug, Clone)]
+pub struct JavaRuntime {
+    pub path: PathBuf,
+    pub version: String,
+    pub major: u32,
+    /// True when the runtime ships with RustCraft (installer-bundled or local runtime folder).
+    pub bundled: bool,
+}
+
+#[cfg(windows)]
+fn java_exe_name() -> &'static str {
+    "java.exe"
+}
+#[cfg(not(windows))]
+fn java_exe_name() -> &'static str {
+    "java"
+}
+
+fn hide_console(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Parses the major version from `java -version` output (`openjdk version "21.0.13" ...`).
+pub fn parse_java_version(text: &str) -> Option<(String, u32)> {
+    for line in text.lines() {
+        let Some(idx) = line.find("version \"") else { continue };
+        let rest = &line[idx + 9..];
+        let Some(end) = rest.find('"') else { continue };
+        let version = rest[..end].trim().to_string();
+        let mut parts = version.split('.');
+        let first = parts.next()?;
+        let major: u32 = if first == "1" { parts.next()?.parse().ok()? } else { first.parse().ok()? };
+        return Some((version, major));
+    }
+    None
+}
+
+fn probe_java(path: &Path) -> Option<(String, u32)> {
+    let mut cmd = Command::new(path);
+    cmd.arg("-version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    parse_java_version(&text)
+}
+
+fn java_candidates(data_dir: &Path) -> Vec<(PathBuf, bool)> {
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    // Explicit override (full path to java.exe or a runtime/JDK directory).
+    for var in ["RUSTCRAFT_JAVA", "FERRITE_JAVA"] {
+        if let Ok(v) = std::env::var(var) {
+            let v = v.trim().trim_matches('"');
+            if !v.is_empty() {
+                let p = PathBuf::from(v);
+                if p.is_dir() {
+                    out.push((p.join("bin").join(java_exe_name()), false));
+                } else {
+                    out.push((p, false));
+                }
+            }
+        }
+    }
+    // Runtime bundled next to RustCraft.exe by the installer (or extracted beside a portable exe).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for sub in ["runtime", "jre"] {
+                out.push((dir.join(sub).join("bin").join(java_exe_name()), true));
+            }
+        }
+    }
+    // Runtime downloaded/extracted into the data folder.
+    out.push((data_dir.join("runtime").join("java21").join("bin").join(java_exe_name()), true));
+    // System Java on PATH, then common install folders.
+    out.push((PathBuf::from(java_exe_name()), false));
+    #[cfg(windows)]
+    {
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let pf = PathBuf::from(pf);
+            for vendor in ["Microsoft", "Eclipse Adoptium", "Java", "Zulu", "BellSoft", "Amazon Corretto", "AdoptOpenJDK"] {
+                let dir = pf.join(vendor);
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                let mut found: Vec<PathBuf> = Vec::new();
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.contains("21") || name.contains("22") || name.contains("23") {
+                        found.push(e.path().join("bin").join("java.exe"));
+                    }
+                }
+                found.sort();
+                for p in found {
+                    out.push((p, false));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Finds a Java 21+ runtime: the bundled runtime next to the executable first, then an explicit
+/// override, a runtime in the data folder, system Java on PATH and common install folders.
+pub fn find_java(data_dir: &Path) -> Option<JavaRuntime> {
+    for (path, bundled) in java_candidates(data_dir) {
+        // Skip obviously missing absolute paths without spawning a process.
+        if path.is_absolute() && !path.is_file() {
+            continue;
+        }
+        if let Some((version, major)) = probe_java(&path) {
+            if major >= 21 {
+                return Some(JavaRuntime { path, version, major, bundled });
+            }
+        }
+    }
+    None
+}
+
+/// Human-readable Java status for the launcher UI.
+#[derive(Debug, Clone)]
+pub struct JavaStatus {
+    pub found: bool,
+    pub bundled: bool,
+    pub version: String,
+    pub path: String,
+}
+
+pub fn java_status(data_dir: &Path) -> JavaStatus {
+    match find_java(data_dir) {
+        Some(j) => JavaStatus {
+            found: true,
+            bundled: j.bundled,
+            version: j.version,
+            path: j.path.display().to_string(),
+        },
+        None => JavaStatus { found: false, bundled: false, version: String::new(), path: String::new() },
+    }
+}
+
+/// Where the singleplayer server jar is cached.
+pub fn server_jar_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("versions").join("1.21.1").join("server.jar")
 }
 
 fn sha1_hex(bytes: &[u8]) -> String {
@@ -145,7 +341,7 @@ fn sha1_hex(bytes: &[u8]) -> String {
 /// Downloads the official vanilla 1.21.1 server jar on first use (cached under
 /// `<data_dir>/versions/1.21.1/server.jar`) and verifies its SHA-1.
 pub fn ensure_server_jar(data_dir: &Path, progress: &dyn Fn(&str)) -> Result<PathBuf> {
-    let jar = data_dir.join("versions").join("1.21.1").join("server.jar");
+    let jar = server_jar_path(data_dir);
     if jar.is_file() && std::fs::metadata(&jar).map(|m| m.len() > 1_000_000).unwrap_or(false) {
         return Ok(jar);
     }
@@ -284,37 +480,58 @@ pub enum LocalEvent {
 /// Starts downloading (if needed) and booting the local server on a background thread.
 /// The running server process is placed into the returned slot once it is ready to accept
 /// connections; dropping the slot's contents stops the server cleanly (`stop` on stdin).
-pub fn launch_world_async(data_dir: PathBuf, world: WorldEntry) -> (Receiver<LocalEvent>, LocalServerSlot) {
+pub fn launch_world_async(
+    data_dir: PathBuf,
+    world: WorldEntry,
+    view_distance: i32,
+    simulation_distance: i32,
+) -> (Receiver<LocalEvent>, LocalServerSlot) {
     let slot: LocalServerSlot = Arc::new(Mutex::new(None));
     let slot_thread = slot.clone();
     let (tx, rx) = mpsc::channel();
-    log::info!("local world: launching '{}' from {}", world.name, data_dir.display());
+    log::info!(
+        "local world: launching '{}' from {} (view {} / simulation {})",
+        world.name,
+        data_dir.display(),
+        view_distance,
+        simulation_distance
+    );
     let _ = std::thread::Builder::new()
         .name("rustcraft-local-world".into())
         .spawn(move || {
-            if let Err(e) = launch_world(&data_dir, world, &slot_thread, &tx) {
+            if let Err(e) = launch_world(&data_dir, world, &slot_thread, &tx, view_distance, simulation_distance) {
                 let _ = tx.send(LocalEvent::Failed(format!("{e:#}")));
             }
         });
     (rx, slot)
 }
 
-fn launch_world(data_dir: &Path, mut world: WorldEntry, slot: &LocalServerSlot, tx: &Sender<LocalEvent>) -> Result<()> {
+fn launch_world(
+    data_dir: &Path,
+    mut world: WorldEntry,
+    slot: &LocalServerSlot,
+    tx: &Sender<LocalEvent>,
+    view_distance: i32,
+    simulation_distance: i32,
+) -> Result<()> {
     let progress = |s: &str| {
         log::info!("local world: {s}");
         let _ = tx.send(LocalEvent::Progress(s.to_string()));
     };
-    progress("Checking the Java runtime...");
-    let java_ok = Command::new("java")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !java_ok {
-        bail!("Java 21 was not found on PATH. Singleplayer worlds run the official vanilla 1.21.1 server locally and need a Java runtime (for example https://adoptium.net).");
-    }
+    progress("Checking the Java 21 runtime...");
+    let java = find_java(data_dir).ok_or_else(|| {
+        anyhow!(
+            "Java 21 was not found. Singleplayer worlds run the official vanilla 1.21.1 server locally and need Java 21. \
+             Install RustCraft with RustCraft-Setup (which bundles a Java 21 runtime when no Java 21 is installed) or \
+             install Java 21 (for example https://adoptium.net)."
+        )
+    })?;
+    log::info!(
+        "local world: using Java {} ({}) at {}",
+        java.version,
+        if java.bundled { "bundled" } else { "system" },
+        java.path.display()
+    );
     let jar = ensure_server_jar(data_dir, &progress)?;
     let dir = world.dir(data_dir);
     std::fs::create_dir_all(&dir)?;
@@ -331,16 +548,32 @@ fn launch_world(data_dir: &Path, mut world: WorldEntry, slot: &LocalServerSlot, 
         format!("level-seed={}\n", world.seed)
     };
     let gamemode = if world.gamemode == "creative" { "creative" } else { "survival" };
+    let view_distance = view_distance.clamp(3, 12);
+    let simulation_distance = simulation_distance.clamp(2, view_distance);
     let props = format!(
-        "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=4\nview-distance=10\nsimulation-distance=8\ngamemode={gamemode}\nforce-gamemode=true\ndifficulty=normal\nlevel-name=world\n{seed_line}allow-nether=true\nspawn-protection=0\nenable-rcon=false\nmotd=RustCraft Singleplayer\nenable-status=true\nsync-chunk-writes=false\nspawn-animals=true\nspawn-monsters=true\nspawn-npcs=true\n"
+        "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=4\nview-distance={view_distance}\nsimulation-distance={simulation_distance}\ngamemode={gamemode}\nforce-gamemode=true\ndifficulty=normal\nlevel-name=world\n{seed_line}allow-nether=true\nspawn-protection=0\nenable-rcon=false\nmotd=RustCraft Singleplayer\nenable-status=true\nsync-chunk-writes=false\nspawn-animals=true\nspawn-monsters=true\nspawn-npcs=true\n"
     );
     std::fs::write(dir.join("server.properties"), props)?;
     progress("Starting the local vanilla server (the first start generates the world)...");
     let stdout = std::fs::File::create(dir.join("server-console.log")).ok();
     let stderr = std::fs::File::create(dir.join("server-error.log")).ok();
-    let mut cmd = Command::new("java");
+    let mut cmd = Command::new(&java.path);
     cmd.current_dir(&dir)
-        .args(["-Xms512M", "-Xmx2G", "-jar"])
+        .args([
+            "-Xms512M",
+            "-Xmx2G",
+            // G1GC tuning for smoother 20 TPS ticks (fewer long GC pauses while the world runs).
+            "-XX:+UseG1GC",
+            "-XX:+ParallelRefProcEnabled",
+            "-XX:MaxGCPauseMillis=50",
+            "-XX:+DisableExplicitGC",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:G1NewSizePercent=20",
+            "-XX:G1ReservePercent=20",
+            "-XX:InitiatingHeapOccupancyPercent=15",
+            "-XX:+PerfDisableSharedMem",
+            "-jar",
+        ])
         .arg(&jar)
         .arg("nogui");
     if let Some(o) = stdout {
@@ -359,7 +592,21 @@ fn launch_world(data_dir: &Path, mut world: WorldEntry, slot: &LocalServerSlot, 
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let child = cmd.spawn().context("failed to start Java (is Java 21 installed?)")?;
+    let child = cmd.spawn().context("failed to start the Java 21 local server")?;
+    // Let the local server keep ticking ahead of the rendering client when CPU is tight
+    // (low-end laptops): mobs, animals and hit registration stay responsive.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetPriorityClass(hProcess: *mut std::ffi::c_void, dwPriorityClass: u32) -> i32;
+        }
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        unsafe {
+            SetPriorityClass(child.as_raw_handle() as *mut std::ffi::c_void, ABOVE_NORMAL_PRIORITY_CLASS);
+        }
+    }
     let pid_file = dir.join("server.pid");
     let _ = std::fs::write(&pid_file, child.id().to_string());
     *slot.lock().unwrap() = Some(LocalServer { child, port, world_dir: dir.clone(), pid_file });
@@ -404,4 +651,65 @@ fn launch_world(data_dir: &Path, mut world: WorldEntry, slot: &LocalServerSlot, 
     }
     *slot.lock().unwrap() = None;
     bail!("the local server did not become ready in time");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_java_version_output() {
+        let out = "openjdk version \"21.0.13.1\" 2026-11-17 LTS\nOpenJDK Runtime Environment Microsoft-16142612 (build 21.0.13.1+2-LTS)\n";
+        assert_eq!(parse_java_version(out), Some(("21.0.13.1".to_string(), 21)));
+        assert_eq!(parse_java_version("java version \"1.8.0_401\"\n"), Some(("1.8.0_401".to_string(), 8)));
+        assert_eq!(parse_java_version("java version \"17.0.9\" 2023-10-17 LTS\n"), Some(("17.0.9".to_string(), 17)));
+        assert_eq!(parse_java_version("no version here"), None);
+    }
+
+    #[test]
+    fn local_server_profile_limits_low_end_machines() {
+        assert_eq!(local_server_profile(10, true), (8, 4));
+        assert_eq!(local_server_profile(12, true), (8, 4));
+        assert_eq!(local_server_profile(5, true), (5, 4));
+        let low_cores = std::thread::available_parallelism().map(|n| n.get() <= 4).unwrap_or(false);
+        let (v, s) = local_server_profile(10, false);
+        if low_cores {
+            assert_eq!((v, s), (8, 4));
+        } else {
+            assert_eq!((v, s), (10, 5));
+            assert_eq!(local_server_profile(6, false), (6, 3));
+        }
+    }
+
+    #[test]
+    fn delete_world_removes_files_and_rejects_unsafe_slugs() {
+        let root = std::env::temp_dir().join(format!("rustcraft-delete-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let w = create_world(&root, "Delete Me", "", "survival").unwrap();
+        let dir = w.dir(&root);
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        let ro = dir.join("world").join("readonly.lock");
+        std::fs::write(&ro, b"x").unwrap();
+        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro, perms).unwrap();
+        assert!(dir.exists());
+        delete_world(&root, &w).unwrap();
+        assert!(!dir.exists());
+        // Unsafe slugs must never escape saves/.
+        let outside = root.join("keep.txt");
+        std::fs::write(&outside, b"keep").unwrap();
+        let bad = WorldEntry {
+            slug: "../keep.txt".into(),
+            name: "bad".into(),
+            seed: String::new(),
+            gamemode: "survival".into(),
+            created_unix: 0,
+            last_played_unix: 0,
+        };
+        assert!(delete_world(&root, &bad).is_err());
+        assert!(outside.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

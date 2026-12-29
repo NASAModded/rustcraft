@@ -35,6 +35,14 @@ if (-not $Iscc -or -not (Test-Path $Iscc)) {
     throw "Inno Setup 6 (ISCC.exe) was not found. Install it from https://jrsoftware.org/isdl.php or pass -Iscc <path>."
 }
 
+# Build (or reuse) the compact bundled Java 21 runtime installed when the target machine has no
+# Java 21 (singleplayer runs the official vanilla server on it).
+$runtimeDir = Join-Path $root "build\jre"
+& (Join-Path $root "scripts\build_runtime.ps1") -Output $runtimeDir
+if (-not (Test-Path (Join-Path $runtimeDir "bin\java.exe"))) {
+    throw "bundled Java 21 runtime was not built at $runtimeDir"
+}
+
 Write-Host "Building RustCraft installer v$Version with $Iscc"
 & $Iscc "/DAppVersion=$Version" (Join-Path $root "installer\rustcraft.iss") | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }

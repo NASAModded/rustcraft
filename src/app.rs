@@ -44,8 +44,10 @@ pub struct App {
     painter: Option<egui_wgpu::winit::Painter>,
     egui_state: Option<egui_winit::State>,
     ui: Option<UiState>,
-    /// First-run launcher state; `Some` while the setup screen is shown.
-    setup: Option<crate::launcher::SetupState>,
+    /// Persistent launcher state (first-run setup, startup screen and in-app launcher page).
+    launcher: crate::launcher::LauncherState,
+    /// True while the full-window launcher is shown in front of the game.
+    launcher_open: bool,
     window: Option<Arc<Window>>,
     last_frame: Instant,
     start_time: Instant,
@@ -66,11 +68,8 @@ impl App {
         // Audio is started once the scene is activated (activate_assets builds the live Game),
         // not here: this early instance is replaced before the first frame.
         let game = assets.as_ref().map(|a| Game::new(registry.clone(), a.clone(), settings.clone(), bridge.clone()));
-        let setup = if assets.is_none() {
-            Some(crate::launcher::SetupState::new(&data_dir, opts.setup_error.clone()))
-        } else {
-            None
-        };
+        let launcher = crate::launcher::LauncherState::new(&data_dir, opts.setup_error.clone());
+        let launcher_open = assets.is_none();
         Self {
             registry,
             assets,
@@ -82,7 +81,8 @@ impl App {
             painter: None,
             egui_state: None,
             ui: None,
-            setup,
+            launcher,
+            launcher_open,
             window: None,
             last_frame: Instant::now(),
             start_time: Instant::now(),
@@ -142,7 +142,9 @@ impl App {
         let mut game = Game::new(self.registry.clone(), assets.clone(), self.settings.clone(), self.bridge.clone());
         game.enable_audio(&self.data_dir);
         let auto_update = game.settings.auto_update;
+        let integrated = matches!(rs.adapter.get_info().device_type, wgpu::DeviceType::IntegratedGpu);
         let mut ui_state = UiState::new(&self.egui_ctx, &assets, &self.data_dir);
+        ui_state.integrated_gpu = integrated;
         if auto_update && !self.opts.no_update_check {
             ui_state.updater.check_async();
         }
@@ -162,7 +164,12 @@ impl App {
         self.assets = Some(assets);
         self.game = Some(game);
         self.ui = Some(ui_state);
-        self.setup = None;
+        // The launcher is the permanent home screen on normal launches. CLI joins/world loads
+        // and "Install & Launch" skip it and go straight into the game.
+        let launch_after_install = self.launcher.launch_on_done;
+        self.launcher.launch_on_done = false;
+        self.launcher.open();
+        self.launcher_open = !launch_after_install && self.opts.autoconnect.is_none() && self.opts.world.is_none();
         if let Some(w) = &self.window {
             w.set_title("RustCraft - Minecraft 1.21.1 Client");
         }
@@ -177,18 +184,17 @@ impl App {
                 .into_iter()
                 .find(|w| w.name.eq_ignore_ascii_case(&name));
             let entry = existing.or_else(|| crate::local::create_world(&self.data_dir, &name, "", "survival").ok());
+            let view_distance = self.game.as_ref().map(|g| g.settings.base_render_distance).unwrap_or(10);
             if let (Some(entry), Some(ui_state)) = (entry, self.ui.as_mut()) {
-                ui::launch_local_world(ui_state, &self.data_dir, entry);
+                ui::launch_local_world(ui_state, &self.data_dir, entry, view_distance);
             }
         }
     }
 
-    /// Loads the freshly downloaded vanilla assets and enters the normal menu.
+    /// Loads the freshly downloaded/installed vanilla assets and enters the normal menu.
     fn finish_setup(&mut self, jar: PathBuf) {
         let Some(rs) = self.painter.as_ref().and_then(|p| p.render_state()) else {
-            if let Some(setup) = self.setup.as_mut() {
-                setup.phase = crate::launcher::SetupPhase::Failed("The graphics surface is unavailable. Please restart RustCraft.".into());
-            }
+            self.launcher.error = Some("The graphics surface is unavailable. Please restart RustCraft.".into());
             return;
         };
         match Assets::load(&jar, &self.registry) {
@@ -200,34 +206,88 @@ impl App {
             Err(e) => {
                 let msg = format!("Downloaded the client jar but could not load the vanilla assets: {e:#}");
                 log::error!("{msg}");
-                if let Some(setup) = self.setup.as_mut() {
-                    setup.phase = crate::launcher::SetupPhase::Failed(msg);
+                self.launcher.error = Some(msg);
+                self.launcher.phase = crate::launcher::LauncherPhase::Idle;
+            }
+        }
+    }
+
+    /// Handles the launcher's primary "Launch" action: enter the already-loaded game, load an
+    /// installed client jar, or start installing 1.21.1 first and launch automatically when done.
+    fn launcher_launch(&mut self) {
+        if self.game.is_some() && self.assets.is_some() {
+            self.launcher.launch_on_done = false;
+            self.launcher_open = false;
+            if let Some(ui) = self.ui.as_mut() {
+                ui.worlds = crate::local::list_worlds(&self.data_dir);
+                ui.delete_confirm = None;
+            }
+            self.launcher.refresh_worlds();
+            self.egui_ctx.request_repaint();
+            return;
+        }
+        if self.launcher.client_installed() {
+            self.launcher.launch_on_done = true;
+            let jar = self.launcher.jar_path();
+            self.finish_setup(jar);
+        } else {
+            self.launcher.launch_on_done = true;
+            self.launcher.start_job(crate::launcher::LauncherJobKind::Install);
+        }
+    }
+
+    fn apply_launcher_action(&mut self, action: crate::launcher::LauncherAction, event_loop: &ActiveEventLoop) {
+        use crate::launcher::LauncherAction;
+        match action {
+            LauncherAction::None => {}
+            LauncherAction::Install { reinstall } => {
+                self.launcher.launch_on_done = false;
+                self.launcher.start_job(if reinstall {
+                    crate::launcher::LauncherJobKind::Reinstall
+                } else {
+                    crate::launcher::LauncherJobKind::Install
+                });
+            }
+            LauncherAction::Launch => self.launcher_launch(),
+            LauncherAction::DeleteWorld(w) => {
+                self.launcher.delete_world(&w);
+                if let Some(ui) = self.ui.as_mut() {
+                    ui.worlds = crate::local::list_worlds(&self.data_dir);
+                    ui.delete_confirm = None;
                 }
+            }
+            LauncherAction::PlayWorld(w) => {
+                self.launcher_open = false;
+                let view_distance = self.game.as_ref().map(|g| g.settings.base_render_distance).unwrap_or(10);
+                if let Some(ui) = self.ui.as_mut() {
+                    ui.worlds = crate::local::list_worlds(&self.data_dir);
+                    ui::launch_local_world(ui, &self.data_dir, w, view_distance);
+                }
+            }
+            LauncherAction::Quit => {
+                event_loop.exit();
             }
         }
     }
 
     /// Redraw path used while the first-run setup/launcher screen is shown (no assets loaded yet).
     fn handle_setup_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        self.last_frame = Instant::now();
+        self.frame_count += 1;
+        self.launcher.poll();
+        if let Some(jar) = self.launcher.take_pending_jar() {
+            self.finish_setup(jar);
+        }
         let (Some(window), Some(painter), Some(egui_state)) =
             (self.window.clone(), self.painter.as_mut(), self.egui_state.as_mut())
         else {
             return;
         };
-        self.last_frame = Instant::now();
-        self.frame_count += 1;
-        let mut pending_jar: Option<PathBuf> = None;
-        if let Some(setup) = self.setup.as_mut() {
-            setup.poll();
-            pending_jar = setup.pending_jar.take();
-        }
         let raw_input = egui_state.take_egui_input(&window);
-        let mut action = crate::launcher::SetupAction::None;
-        let data_dir = self.data_dir.clone();
+        let mut action = crate::launcher::LauncherAction::None;
+        let launcher = &mut self.launcher;
         let full_output = self.egui_ctx.run_pass(raw_input, |ctx| {
-            if let Some(setup) = self.setup.as_ref() {
-                action = crate::launcher::draw_setup(ctx, setup, &data_dir);
-            }
+            action = crate::launcher::draw_launcher(ctx, launcher, false);
         });
         egui_state.handle_platform_output(&window, full_output.platform_output);
         let ppp = full_output.pixels_per_point;
@@ -249,21 +309,7 @@ impl App {
                 return;
             }
         }
-        match action {
-            crate::launcher::SetupAction::Download => {
-                if let Some(setup) = self.setup.as_mut() {
-                    setup.start_download();
-                }
-            }
-            crate::launcher::SetupAction::Quit => {
-                event_loop.exit();
-                return;
-            }
-            crate::launcher::SetupAction::None => {}
-        }
-        if let Some(jar) = pending_jar {
-            self.finish_setup(jar);
-        }
+        self.apply_launcher_action(action, event_loop);
         self.egui_ctx.request_repaint();
     }
 
@@ -271,6 +317,18 @@ impl App {
         if self.game.is_none() {
             self.handle_setup_redraw(event_loop);
             return;
+        }
+        // Launcher background jobs (install / reinstall) keep running while the game is loaded.
+        self.launcher.poll();
+        if let Some(jar) = self.launcher.take_pending_jar() {
+            log::info!("launcher: Minecraft 1.21.1 files ready at {}", jar.display());
+        }
+        if self.ui.as_ref().map(|u| u.open_launcher_request).unwrap_or(false) {
+            if let Some(u) = self.ui.as_mut() {
+                u.open_launcher_request = false;
+            }
+            self.launcher.open();
+            self.launcher_open = true;
         }
         let (Some(window), Some(painter), Some(egui_state), Some(ui), Some(game), Some(assets)) = (
             self.window.clone(),
@@ -358,8 +416,16 @@ impl App {
         let raw_input = egui_state.take_egui_input(&window);
         let data_dir = self.data_dir.clone();
         let bridge = self.bridge.clone();
+        // The permanent launcher replaces the normal UI while it is open.
+        let mut launcher_action = crate::launcher::LauncherAction::None;
+        let launcher_open = self.launcher_open;
+        let launcher = &mut self.launcher;
         let full_output = self.egui_ctx.run_pass(raw_input, |ctx| {
-            ui::draw(ctx, ui, game, &bridge, &data_dir);
+            if launcher_open {
+                launcher_action = crate::launcher::draw_launcher(ctx, launcher, true);
+            } else {
+                ui::draw(ctx, ui, game, &bridge, &data_dir);
+            }
         });
         // Vanilla-style UI click for menu / overlay interactions (never while the pointer is
         // captured for gameplay or when clicking merely to re-capture it).
@@ -424,9 +490,16 @@ impl App {
                 std::thread::sleep(std::time::Duration::from_secs_f32(target - elapsed));
             }
         }
+        if self.launcher_open || self.launcher.is_busy() {
+            self.egui_ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        self.apply_launcher_action(launcher_action, event_loop);
     }
 
     fn handle_keyboard(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
+        if self.launcher_open {
+            return;
+        }
         if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
             self.ctrl_held = state == ElementState::Pressed;
         }
