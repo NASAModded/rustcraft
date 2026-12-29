@@ -2,6 +2,7 @@
 mod app;
 mod audio;
 mod game;
+mod hybrid;
 mod launcher;
 mod local;
 mod math;

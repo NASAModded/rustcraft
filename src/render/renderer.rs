@@ -235,6 +235,88 @@ fn make_sub_mesh(device: &wgpu::Device, data: &crate::world::mesh::MeshData) -> 
     })
 }
 
+/// Grow-only GPU vertex/index buffers for geometry that is rebuilt every frame (players, mobs,
+/// first-person hand, dropped items). Re-uploading through `queue.write_buffer` into existing
+/// buffers avoids allocating fresh wgpu buffers in the driver every frame, which is noticeably
+/// cheaper on integrated GPUs such as Intel Iris Xe.
+struct DynamicMesh {
+    vertices: Option<wgpu::Buffer>,
+    indices: Option<wgpu::Buffer>,
+    vertex_cap: u64,
+    index_cap: u64,
+    index_count: u32,
+    tris: usize,
+}
+
+impl DynamicMesh {
+    const fn new() -> Self {
+        Self { vertices: None, indices: None, vertex_cap: 0, index_cap: 0, index_count: 0, tris: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index_count == 0
+    }
+
+    fn clear(&mut self) {
+        self.index_count = 0;
+        self.tris = 0;
+    }
+
+    fn upload<V: bytemuck::Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, vertices: &[V], indices: &[u32]) {
+        if vertices.is_empty() || indices.is_empty() {
+            self.clear();
+            return;
+        }
+        let vbytes: &[u8] = bytemuck::cast_slice(vertices);
+        let ibytes: &[u8] = bytemuck::cast_slice(indices);
+        let vlen = vbytes.len() as u64;
+        let ilen = ibytes.len() as u64;
+        if self.vertices.is_none() || self.vertex_cap < vlen {
+            let cap = vlen.next_power_of_two().max(4096);
+            self.vertices = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.vertex_cap = cap;
+        }
+        if self.indices.is_none() || self.index_cap < ilen {
+            let cap = ilen.next_power_of_two().max(2048);
+            self.indices = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.index_cap = cap;
+        }
+        if let Some(vb) = &self.vertices {
+            queue.write_buffer(vb, 0, vbytes);
+        }
+        if let Some(ib) = &self.indices {
+            queue.write_buffer(ib, 0, ibytes);
+        }
+        self.index_count = indices.len() as u32;
+        self.tris = indices.len() / 3;
+    }
+
+    fn upload_mesh_data(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        data: Option<&crate::world::mesh::MeshData>,
+    ) {
+        match data {
+            Some(d) if !d.vertices.is_empty() && !d.indices.is_empty() => {
+                self.upload(device, queue, label, &d.vertices, &d.indices);
+            }
+            _ => self.clear(),
+        }
+    }
+}
+
 impl GpuChunk {
     fn from_mesh(device: &wgpu::Device, mesh: &ChunkMesh, pos: ChunkPos) -> Self {
         let make = |data: &crate::world::mesh::MeshData| -> Option<GpuSubMesh> { make_sub_mesh(device, data) };
@@ -290,19 +372,16 @@ pub struct SceneRenderer {
     default_skins: [(wgpu::Texture, wgpu::BindGroup); 2],
     skins: HashMap<u128, (wgpu::Texture, wgpu::BindGroup)>,
     skin_sampler: wgpu::Sampler,
-    player_vbuf: Option<wgpu::Buffer>,
-    player_ibuf: Option<wgpu::Buffer>,
+    player_mesh: DynamicMesh,
     player_draws: Vec<(u32, u32, u128, bool)>,
-    mob_vbuf: Option<wgpu::Buffer>,
-    mob_ibuf: Option<wgpu::Buffer>,
+    mob_mesh: DynamicMesh,
     mob_draws: Vec<(u32, u32, u128, bool)>,
-    hand_vbuf: Option<wgpu::Buffer>,
-    hand_ibuf: Option<wgpu::Buffer>,
-    hand_block_opaque: Option<GpuSubMesh>,
-    hand_block_cutout: Option<GpuSubMesh>,
+    hand_mesh: DynamicMesh,
+    hand_block_opaque: DynamicMesh,
+    hand_block_cutout: DynamicMesh,
     item_atlas: wgpu::Texture,
-    world_items_opaque: Option<GpuSubMesh>,
-    world_items_cutout: Option<GpuSubMesh>,
+    world_items_opaque: DynamicMesh,
+    world_items_cutout: DynamicMesh,
     blit_layout: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
     blit_sampler: wgpu::Sampler,
@@ -1458,19 +1537,16 @@ impl SceneRenderer {
             default_skins: [wide_skin, slim_skin],
             skins: HashMap::new(),
             skin_sampler,
-            player_vbuf: None,
-            player_ibuf: None,
+            player_mesh: DynamicMesh::new(),
             player_draws: Vec::new(),
-            mob_vbuf: None,
-            mob_ibuf: None,
+            mob_mesh: DynamicMesh::new(),
             mob_draws: Vec::new(),
-            hand_vbuf: None,
-            hand_ibuf: None,
-            hand_block_opaque: None,
-            hand_block_cutout: None,
+            hand_mesh: DynamicMesh::new(),
+            hand_block_opaque: DynamicMesh::new(),
+            hand_block_cutout: DynamicMesh::new(),
             item_atlas,
-            world_items_opaque: None,
-            world_items_cutout: None,
+            world_items_opaque: DynamicMesh::new(),
+            world_items_cutout: DynamicMesh::new(),
             blit_layout,
             blit_pipeline,
             blit_sampler,
@@ -1675,17 +1751,19 @@ impl SceneRenderer {
             let settings = b.settings;
             let scale = b.render_scale.clamp(0.25, 1.0);
             let ops = std::mem::take(&mut b.mesh_ops);
-            let players = b.players.clone();
-            let mobs = b.mobs.clone();
+            // The game thread rebuilds all of these every frame in `Game::update_bridge`
+            // (and clears them on the menu), so move them out instead of deep-cloning.
+            let players = std::mem::take(&mut b.players);
+            let mobs = std::mem::take(&mut b.mobs);
             let uploads = std::mem::take(&mut b.skin_uploads);
-            let hand = b.hand.clone();
-            let hand_block = b.hand_block.clone();
-            let world_items = b.world_items.clone();
+            let hand = b.hand.take();
+            let hand_block = b.hand_block.take();
+            let world_items = b.world_items.take();
             let item_tiles = std::mem::take(&mut b.item_tile_uploads);
             let atlas_reload = b.atlas_reload.take();
             let bw = b.screen_dimensions[0];
             let bh = b.screen_dimensions[1];
-            let signs = b.signs.clone();
+            let signs = std::mem::take(&mut b.signs);
             (frame, settings, scale, ops, players, mobs, uploads, hand, hand_block, world_items, item_tiles, atlas_reload, bw, bh, signs)
         };
         let _ = (bridge_w, bridge_h);
@@ -1845,7 +1923,12 @@ impl SceneRenderer {
         let planes = frustum_planes(&vp);
         let cam = v3(frame.cam_pos[0], frame.cam_pos[1], frame.cam_pos[2]);
         let max_dist = (frame.fog_end + 24.0).max(64.0);
-        let mut visible: Vec<(f32, ChunkPos, [f32; 3], usize)> = Vec::with_capacity(self.chunks.len());
+        // Reuse the visibility scratch buffer allocated on an earlier frame.
+        let mut visible = std::mem::take(&mut self.visible_scratch);
+        visible.clear();
+        if visible.capacity() < self.chunks.len() {
+            visible.reserve(self.chunks.len() - visible.capacity());
+        }
         let mut culled = 0usize;
         for (pos, c) in &self.chunks {
             let d = (v3(c.center[0], c.center[1], c.center[2]) - cam).length();
@@ -1890,20 +1973,10 @@ impl SceneRenderer {
             append_layered(&mut pverts, &mut pidx, &mut pdraws, mesh, p.skin_id, p.slim);
         }
         if pdraws.is_empty() {
-            self.player_vbuf = None;
-            self.player_ibuf = None;
+            self.player_mesh.clear();
             self.player_draws.clear();
         } else {
-            self.player_vbuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("player_vbuf"),
-                contents: bytemuck::cast_slice(&pverts),
-                usage: wgpu::BufferUsages::VERTEX,
-            }));
-            self.player_ibuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("player_ibuf"),
-                contents: bytemuck::cast_slice(&pidx),
-                usage: wgpu::BufferUsages::INDEX,
-            }));
+            self.player_mesh.upload(device, queue, "player", &pverts, &pidx);
             self.player_draws = pdraws;
         }
         let players_visible = self.player_draws.len();
@@ -1930,51 +2003,25 @@ impl SceneRenderer {
             }
         }
         if mdraws.is_empty() {
-            self.mob_vbuf = None;
-            self.mob_ibuf = None;
+            self.mob_mesh.clear();
             self.mob_draws.clear();
         } else {
-            self.mob_vbuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("mob_vbuf"),
-                contents: bytemuck::cast_slice(&mverts),
-                usage: wgpu::BufferUsages::VERTEX,
-            }));
-            self.mob_ibuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("mob_ibuf"),
-                contents: bytemuck::cast_slice(&midx),
-                usage: wgpu::BufferUsages::INDEX,
-            }));
+            self.mob_mesh.upload(device, queue, "mob", &mverts, &midx);
             self.mob_draws = mdraws;
         }
 
         // ----- First-person hand: arm + held block, rebuilt each frame in camera space -----
-        let mut hand_index_count = 0u32;
+        self.hand_mesh.clear();
         if let Some(h) = &hand {
             let mesh = build_hand_mesh(h, frame.cam_pos, frame.cam_right, frame.cam_up, frame.cam_fwd);
             if !mesh.indices.is_empty() {
-                self.hand_vbuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("hand_vbuf"),
-                    contents: bytemuck::cast_slice(&mesh.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }));
-                self.hand_ibuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("hand_ibuf"),
-                    contents: bytemuck::cast_slice(&mesh.indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                }));
-                hand_index_count = mesh.indices.len() as u32;
-            } else {
-                self.hand_vbuf = None;
-                self.hand_ibuf = None;
+                self.hand_mesh.upload(device, queue, "hand", &mesh.vertices, &mesh.indices);
             }
-        } else {
-            self.hand_vbuf = None;
-            self.hand_ibuf = None;
         }
-        self.hand_block_opaque = hand_block.as_ref().and_then(|b| make_sub_mesh(device, &b.opaque));
-        self.hand_block_cutout = hand_block.as_ref().and_then(|b| make_sub_mesh(device, &b.cutout));
-        self.world_items_opaque = world_items.as_ref().and_then(|b| make_sub_mesh(device, &b.opaque));
-        self.world_items_cutout = world_items.as_ref().and_then(|b| make_sub_mesh(device, &b.cutout));
+        self.hand_block_opaque.upload_mesh_data(device, queue, "hand_block_opaque", hand_block.as_ref().map(|b| &b.opaque));
+        self.hand_block_cutout.upload_mesh_data(device, queue, "hand_block_cutout", hand_block.as_ref().map(|b| &b.cutout));
+        self.world_items_opaque.upload_mesh_data(device, queue, "world_items_opaque", world_items.as_ref().map(|b| &b.opaque));
+        self.world_items_cutout.upload_mesh_data(device, queue, "world_items_cutout", world_items.as_ref().map(|b| &b.cutout));
 
         if shadow_enabled {
             let mut casters: Vec<ChunkPos> = Vec::new();
@@ -2104,27 +2151,33 @@ impl SceneRenderer {
                 }
             }
             // Dropped item entities: block cubes (opaque) and item sprites (cutout).
-            if let Some(m) = &self.world_items_opaque {
-                pass.set_pipeline(&self.opaque_pipeline);
-                pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                draw_calls += 1;
-                opaque_tris += m.tris;
+            if !self.world_items_opaque.is_empty() {
+                let m = &self.world_items_opaque;
+                if let (Some(vb), Some(ib)) = (&m.vertices, &m.indices) {
+                    pass.set_pipeline(&self.opaque_pipeline);
+                    pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    opaque_tris += m.tris;
+                }
             }
-            if let Some(m) = &self.world_items_cutout {
-                pass.set_pipeline(&self.cutout_pipeline);
-                pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                draw_calls += 1;
-                cutout_tris += m.tris;
+            if !self.world_items_cutout.is_empty() {
+                let m = &self.world_items_cutout;
+                if let (Some(vb), Some(ib)) = (&m.vertices, &m.indices) {
+                    pass.set_pipeline(&self.cutout_pipeline);
+                    pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    cutout_tris += m.tris;
+                }
             }
             // Remote players (before translucent water so they show through it correctly)
             if !self.player_draws.is_empty() {
-                if let (Some(vb), Some(ib)) = (&self.player_vbuf, &self.player_ibuf) {
+                if let (Some(vb), Some(ib)) = (&self.player_mesh.vertices, &self.player_mesh.indices) {
                     pass.set_pipeline(&self.player_pipeline);
                     pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
@@ -2144,7 +2197,7 @@ impl SceneRenderer {
             }
             // Mobs share the player box-model pipeline with their own entity textures.
             if !self.mob_draws.is_empty() {
-                if let (Some(vb), Some(ib)) = (&self.mob_vbuf, &self.mob_ibuf) {
+                if let (Some(vb), Some(ib)) = (&self.mob_mesh.vertices, &self.mob_mesh.indices) {
                     pass.set_pipeline(&self.player_pipeline);
                     pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
@@ -2188,35 +2241,41 @@ impl SceneRenderer {
             }
             // First-person view model: held block cube, then the arm, then the held-item sprite
             // (cutout) in front so the item reads as being held right at the hand.
-            if let Some(m) = &self.hand_block_opaque {
-                pass.set_pipeline(&self.opaque_pipeline);
-                pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                draw_calls += 1;
-                player_tris += m.tris;
+            if !self.hand_block_opaque.is_empty() {
+                let m = &self.hand_block_opaque;
+                if let (Some(vb), Some(ib)) = (&m.vertices, &m.indices) {
+                    pass.set_pipeline(&self.opaque_pipeline);
+                    pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    player_tris += m.tris;
+                }
             }
-            if hand_index_count > 0 {
-                if let (Some(vb), Some(ib)) = (&self.hand_vbuf, &self.hand_ibuf) {
+            if !self.hand_mesh.is_empty() {
+                if let (Some(vb), Some(ib)) = (&self.hand_mesh.vertices, &self.hand_mesh.indices) {
                     pass.set_pipeline(&self.player_pipeline);
                     pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
                     pass.set_bind_group(1, Some(&self.default_skins[0].1), &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
                     pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..hand_index_count, 0, 0..1);
+                    pass.draw_indexed(0..self.hand_mesh.index_count, 0, 0..1);
                     draw_calls += 1;
-                    player_tris += (hand_index_count / 3) as usize;
+                    player_tris += self.hand_mesh.tris;
                 }
             }
-            if let Some(m) = &self.hand_block_cutout {
-                pass.set_pipeline(&self.cutout_pipeline);
-                pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                draw_calls += 1;
-                player_tris += m.tris;
+            if !self.hand_block_cutout.is_empty() {
+                let m = &self.hand_block_cutout;
+                if let (Some(vb), Some(ib)) = (&m.vertices, &m.indices) {
+                    pass.set_pipeline(&self.cutout_pipeline);
+                    pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    player_tris += m.tris;
+                }
             }
         }
         if settings.advanced_lighting {

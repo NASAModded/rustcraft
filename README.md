@@ -358,7 +358,7 @@ RustCraft's optimizer is not a wrapper around another launcher — every feature
 
 | Optimization | What it does |
 | --- | --- |
-| **Parallel chunk meshing** | A worker pool (default: cores − 1, clamped to 4–8 threads) bakes chunk meshes off the game thread from immutable `Arc<Chunk>` snapshots. Stale jobs are version-checked and dropped. |
+| **Parallel chunk meshing** | A worker pool bakes chunk meshes off the game thread from immutable `Arc<Chunk>` snapshots. On hybrid CPUs (Intel 12th gen and newer: P-cores + E-cores) it runs one worker per E-core, pinned to that core at below-normal priority, so the P-cores stay free for the game/render thread; on homogeneous CPUs it uses cores − 1 threads (clamped 2–6). The mesher pre-bakes the 3x3 neighborhood into a flat state table, so the inner loop has no hash lookups, block-name searches or per-corner heap allocations. Stale jobs are version-checked and dropped. |
 | **Hidden-face culling** | Only block faces exposed to air/transparent neighbours become quads. Emissive blocks and same-block glass/leaves/water/ice neighbours use explicit rules. |
 | **Baked ambient occlusion + smooth light** | Per-vertex AO and smooth sky/block light are computed once at mesh time and packed into the vertex stream (no extra lighting pass). |
 | **Frustum + distance culling** | Each frame, chunk AABBs are tested against the six frustum planes and the effective render distance; skipped chunks are reported live. Players are culled the same way. |
@@ -509,6 +509,7 @@ src/
                        combat/actions, camera modes, chat
   local.rs             singleplayer worlds: world list/metadata, server jar download, local server process
   perf.rs              settings, optimizer modes, frame-time stats, adaptive resolution / render distance
+  hybrid.rs            hybrid CPU topology detection (Intel P/E cores) + E-core worker affinity helpers
   math.rs              column-major matrix/vector math, camera, frustum planes + AABB tests
   nbt.rs               network NBT reader/skipper + chat component flattening / translation handling
   mc/
@@ -525,7 +526,7 @@ src/
     chunk.rs           chunk storage + paletted-container decoder + light + section block updates + sign block entities
     signs.rs           sign block-entity NBT (front/back messages, dye colour, glowing, waxed) + dye colour tables
     mesh.rs            hidden-face culling, AO, smooth light, quad emission, 28-byte vertex format
-    mesher.rs          background mesh worker pool
+    mesher.rs          background mesh worker pool (pinned to E-cores on hybrid Intel CPUs)
   render/
     mod.rs             shared render bridge, settings, feedback, sky/time-of-day palette
     renderer.rs        HDR offscreen scene target, 2048² sun shadow map + depth pass, bloom chain, pipelines, skins/armor/overlay layers, mobs, dropped/held items, hand, GPU chunk cache, 3D cloud noise, atlas hot-swap, blit
