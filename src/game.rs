@@ -29,6 +29,7 @@ pub struct ItemStack {
     pub item: String,
     pub item_id: i32,
     pub count: u8,
+    pub extras: crate::mc::slot::SlotExtras,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -159,6 +160,8 @@ pub struct WorldEntity {
     pub vz: f64,
     /// Item stack carried by `minecraft:item` entities (from entity metadata).
     pub item: Option<crate::mc::slot::SlotItem>,
+    /// Full data components for the carried item (item entities, item frames, ...).
+    pub item_extras: crate::mc::slot::SlotExtras,
     pub age: f32,
     pub walk_phase: f32,
     pub walk_amp: f32,
@@ -461,6 +464,17 @@ pub struct BreakState {
     pub hit_timer: f32,
 }
 
+/// Optimistically placed block awaiting the server's block update (cleared on confirm or TTL).
+#[derive(Debug, Clone, Copy)]
+pub struct PendingPlace {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub from: u16,
+    pub to: u16,
+    pub ttl: f32,
+}
+
 /// Synthetic container type used for 'open_horse_screen' (the menu registry only has ids 0..24).
 pub const CONTAINER_HORSE: i32 = 100;
 
@@ -680,6 +694,78 @@ pub fn is_interactive_block_name(name: &str) -> bool {
     )
 }
 
+/// Lists installable client resource packs (`.zip` files and folders with pack.mcmeta/assets) in
+/// `<data dir>/resourcepacks`, sorted by name.
+pub fn list_resource_packs(data_dir: &std::path::Path) -> Vec<String> {
+    let dir = data_dir.join("resourcepacks");
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+            if name.starts_with('.') {
+                continue;
+            }
+            if p.is_file() && p.extension().map(|x| x.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                out.push(name);
+            } else if p.is_dir() && (p.join("pack.mcmeta").exists() || p.join("assets").is_dir()) {
+                out.push(name);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    out
+}
+
+fn pack_sha1_hex(bytes: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(bytes);
+    let d: [u8; 20] = h.finalize().into();
+    let mut s = String::with_capacity(40);
+    for b in d {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Reads a resource pack file (zip bytes or folder) into zip bytes for overlay loading.
+fn read_pack_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    if path.is_file() {
+        return std::fs::read(path).ok();
+    }
+    if !path.is_dir() {
+        return None;
+    }
+    use std::io::Write;
+    fn collect(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect(root, &p, out);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push((rel.to_string_lossy().replace('\\', "/"), p));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(path, path, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zw = zip::ZipWriter::new(cursor);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (rel, p) in files {
+        let bytes = std::fs::read(&p).ok()?;
+        zw.start_file(rel, opts).ok()?;
+        zw.write_all(&bytes).ok()?;
+    }
+    let cursor = zw.finish().ok()?;
+    Some(cursor.into_inner())
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PackOrigin {
     Config,
@@ -692,6 +778,7 @@ enum PackCallback {
     Config { count: usize },
     Push { uuid: u128 },
     Pop,
+    Client,
 }
 
 pub struct Game {
@@ -700,6 +787,8 @@ pub struct Game {
     pub data_dir: Option<std::path::PathBuf>,
     /// Server resource packs currently applied, in push order: (url, sha1, zip bytes).
     pub pack_stack: Vec<(String, String, Vec<u8>)>,
+    /// Enabled client resource packs from `<data dir>/resourcepacks` (applied below server packs).
+    client_pack_stack: Vec<(String, String, Vec<u8>)>,
     pack_rx: Vec<(PackOrigin, std::sync::mpsc::Receiver<Result<Vec<(String, String, Vec<u8>)>, String>>)>,
     assets_reload_rx: Option<std::sync::mpsc::Receiver<Result<Assets, String>>>,
     reload_callbacks: Vec<PackCallback>,
@@ -766,11 +855,19 @@ pub struct Game {
     pub thunder_level: f32,
     /// Jukebox songs currently playing (block positions from LEVEL_EVENT 1010/1011).
     pub jukebox_songs: Vec<(i32, i32, i32)>,
+    /// Active jukebox sound event per block position (for stopping on LEVEL_EVENT 1011).
+    jukebox_playing: HashMap<(i32, i32, i32), String>,
+    /// Seconds until the next background music track starts.
+    music_timer: f32,
+    /// Currently playing background music event name (for stopping/replacing).
+    music_track: Option<String>,
     /// Vehicle entity id the local player is riding (from SET_PASSENGERS), if any.
     pub local_riding: Option<i32>,
     pub time_cycle: bool,
     pub target: Option<BlockTarget>,
     pub breaking: Option<BreakState>,
+    /// Client-side predicted block placement (vanilla hides the server round-trip for placing).
+    pending_place: Option<PendingPlace>,
     repeat_place_wait: f32,
     sequence: i32,
     pub swing_anim: f32,
@@ -873,6 +970,7 @@ impl Game {
             assets,
             data_dir: None,
             pack_stack: Vec::new(),
+            client_pack_stack: Vec::new(),
             pack_rx: Vec::new(),
             assets_reload_rx: None,
             reload_callbacks: Vec::new(),
@@ -928,10 +1026,14 @@ impl Game {
             time_offset: 0.0,
             thunder_level: 0.0,
             jukebox_songs: Vec::new(),
+            jukebox_playing: HashMap::new(),
+            music_timer: 45.0,
+            music_track: None,
             local_riding: None,
             time_cycle: true,
             target: None,
             breaking: None,
+            pending_place: None,
             repeat_place_wait: 0.0,
             sequence: 1,
             swing_anim: 0.0,
@@ -1011,6 +1113,14 @@ impl Game {
     }
 
     pub fn disconnect_silent(&mut self) {
+        if let Some(a) = &self.audio {
+            a.stop_all();
+        }
+        self.pending_place = None;
+        self.jukebox_songs.clear();
+        self.jukebox_playing.clear();
+        self.music_track = None;
+        self.music_timer = 45.0;
         if let Some(net) = &self.net {
             let _ = net.cmd_tx.send(NetCommand::Close);
         }
@@ -1254,6 +1364,53 @@ impl Game {
         if self.audio.is_none() {
             self.audio = Some(crate::audio::AudioEngine::new(data_dir.to_path_buf()));
         }
+        // Apply any client resource packs enabled in settings before the first frame.
+        self.reload_client_packs(false);
+    }
+
+    fn sync_audio_packs(&self) {
+        let Some(audio) = &self.audio else { return };
+        let packs: Vec<Vec<u8>> = self
+            .client_pack_stack
+            .iter()
+            .chain(self.pack_stack.iter())
+            .map(|p| p.2.clone())
+            .collect();
+        audio.set_pack_sources(packs);
+    }
+
+    /// Re-reads the enabled client resource packs from `<data dir>/resourcepacks` into
+    /// `client_pack_stack`, requesting an asset reload if the set changed.
+    pub fn reload_client_packs(&mut self, notify: bool) {
+        let Some(dir) = self.data_dir.clone() else { return };
+        let root = dir.join("resourcepacks");
+        let mut new_stack: Vec<(String, String, Vec<u8>)> = Vec::new();
+        for name in self.settings.client_resource_packs.clone() {
+            let path = root.join(&name);
+            let Some(bytes) = read_pack_bytes(&path) else {
+                log::warn!("client resource pack '{name}' is missing or unreadable");
+                continue;
+            };
+            let sha = pack_sha1_hex(&bytes);
+            new_stack.push((name, sha, bytes));
+        }
+        let changed = new_stack.len() != self.client_pack_stack.len()
+            || new_stack
+                .iter()
+                .zip(self.client_pack_stack.iter())
+                .any(|(a, b)| a.0 != b.0 || a.1 != b.1);
+        self.client_pack_stack = new_stack;
+        if changed {
+            self.request_assets_reload(if notify { PackCallback::Client } else { PackCallback::None });
+        } else {
+            self.sync_audio_packs();
+        }
+    }
+
+    /// Applies the given client resource pack list from the Settings UI.
+    pub fn apply_client_resource_packs(&mut self, names: Vec<String>) {
+        self.settings.client_resource_packs = names;
+        self.reload_client_packs(true);
     }
 
     // ------------------------------------------------------------------
@@ -1359,7 +1516,13 @@ impl Game {
     }
 
     fn start_assets_reload(&mut self) {
-        let overlays: Vec<Vec<u8>> = self.pack_stack.iter().map(|p| p.2.clone()).collect();
+        let overlays: Vec<Vec<u8>> = self
+            .client_pack_stack
+            .iter()
+            .chain(self.pack_stack.iter())
+            .map(|p| p.2.clone())
+            .collect();
+        self.sync_audio_packs();
         let jar = self.assets.jar_path.clone();
         let registry = self.registry.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1432,6 +1595,17 @@ impl Game {
             PackCallback::Pop => {
                 if ok {
                     self.emit_chat(ChatKind::System, "Server resource pack removed.".into());
+                }
+            }
+            PackCallback::Client => {
+                if ok {
+                    let n = self.client_pack_stack.len();
+                    self.emit_chat(
+                        ChatKind::System,
+                        format!("Client resource packs reloaded ({n} enabled): textures, models, language and sounds updated."),
+                    );
+                } else {
+                    self.emit_chat(ChatKind::System, "Client resource packs failed to load.".into());
                 }
             }
         }
@@ -1511,7 +1685,13 @@ impl Game {
                 Ok(assets) => {
                     self.install_reloaded_assets(assets);
                     let layers = self.assets.layer_paths.len();
-                    log::info!("assets reloaded with {} server resource pack overlay(s): {} atlas tiles", self.pack_stack.len(), layers);
+                    log::info!(
+                    "assets reloaded with {} resource pack overlay(s) ({} client, {} server): {} atlas tiles",
+                    self.client_pack_stack.len() + self.pack_stack.len(),
+                    self.client_pack_stack.len(),
+                    self.pack_stack.len(),
+                    layers
+                );
                 }
                 Err(e) => {
                     log::warn!("asset reload failed: {e}");
@@ -1666,6 +1846,11 @@ impl Game {
                 play_s2c::BLOCK_UPDATE => {
                     let pos = r.position()?;
                     let state = r.varint()?.clamp(0, u16::MAX as i32) as u16;
+                    if let Some(p) = self.pending_place {
+                        if p.x == pos.0 && p.y == pos.1 && p.z == pos.2 {
+                            self.pending_place = None;
+                        }
+                    }
                     self.set_world_block(pos.0, pos.1, pos.2, state);
                 }
                 play_s2c::BLOCK_ENTITY_DATA => {
@@ -2345,6 +2530,7 @@ impl Game {
                     let eid = r.varint()?;
                     let mut sneaking: Option<bool> = None;
                     let mut slot_item: Option<crate::mc::slot::SlotItem> = None;
+                    let mut slot_extras = crate::mc::slot::SlotExtras::default();
                     let mut size_varint: Option<i32> = None;
                     let mut villager_data: Option<(i32, i32)> = None;
                     let mut mbytes: Vec<(u8, u8)> = Vec::new();
@@ -2407,6 +2593,7 @@ impl Game {
                                         // Slot-typed entity metadata (e.g. an item entity's stack).
                                         if sd.item.is_some() {
                                             slot_item = sd.item;
+                                            slot_extras = sd.extras;
                                         }
                                     }
                                     Err(_) => break,
@@ -2465,15 +2652,21 @@ impl Game {
                         }
                     }
                     if let Some(item) = slot_item {
-                        let is_item_entity = self
+                        let ty_name = self
                             .entities
                             .get(&eid)
-                            .map(|e| matches!(self.entity_type_name(e.type_id), "minecraft:item" | "item"))
-                            .unwrap_or(false);
+                            .map(|e| self.entity_type_name(e.type_id).to_string())
+                            .unwrap_or_default();
+                        let is_item_entity = matches!(ty_name.as_str(), "minecraft:item" | "item");
                         if is_item_entity {
                             if let Some(e) = self.entities.get_mut(&eid) {
                                 e.item = Some(item);
+                                e.item_extras = slot_extras.clone();
                             }
+                        } else if let Some(e) = self.entities.get_mut(&eid) {
+                            // Other slot-bearing entities (item frames, etc.) keep their item.
+                            e.item = Some(item);
+                            e.item_extras = slot_extras.clone();
                         }
                     }
                     if let Some(sz) = size_varint {
@@ -2760,7 +2953,33 @@ impl Game {
                     }
                 }
                 play_s2c::STOP_SOUND => {
-                    // Rarely used by vanilla servers (jukebox / music stops); ignored.
+                    // flags: 0x01 = source present, 0x02 = resource location present.
+                    let flags = r.u8()?;
+                    let source = if flags & 1 != 0 { Some(r.varint()?) } else { None };
+                    let sound = if flags & 2 != 0 { Some(r.string()?) } else { None };
+                    if let Some(a) = &self.audio {
+                        if let Some(name) = sound {
+                            let short = name.strip_prefix("minecraft:").unwrap_or(&name).to_string();
+                            a.stop_event(&short);
+                            if self.music_track.as_deref() == Some(short.as_str()) {
+                                self.music_track = None;
+                            }
+                            self.jukebox_playing.retain(|_, v| v != &short);
+                        } else if source.is_some() {
+                            // Source-only stop (e.g. resource reload): stop music/records, keep UI sounds.
+                            if let Some(track) = self.music_track.take() {
+                                a.stop_event(&track);
+                            }
+                            for ev in self.jukebox_playing.values() {
+                                a.stop_event(ev);
+                            }
+                            self.jukebox_playing.clear();
+                        } else {
+                            a.stop_all();
+                            self.music_track = None;
+                            self.jukebox_playing.clear();
+                        }
+                    }
                 }
                 play_s2c::RESPAWN => {
                     let _dim_type = r.varint()?;
@@ -2949,13 +3168,50 @@ impl Game {
                             self.spawn_block_fragments(cx, cy, cz, st, 26, 0.45, 3.2);
                             self.play_block_sound(st, "break", 0.8, 0.8, [cx, cy, cz]);
                         }
-                        // Jukebox play / stop (parrots dance nearby while a song plays).
+                        // Jukebox play / stop (parrots dance nearby while a song plays; music
+                        // discs are real vanilla OGG tracks resolved through sounds.json).
                         1010 => {
                             if !self.jukebox_songs.contains(&pos) {
                                 self.jukebox_songs.push(pos);
                             }
+                            // Data is the jukebox item id (Item.getId in 1.21.1); map music_disc_* -> music_disc.*
+                            let item_name = self.registry.item_name(data).to_string();
+                            if let Some(rest) = item_name.strip_prefix("music_disc_") {
+                                let event = format!("music_disc.{rest}");
+                                if let Some(prev) = self.jukebox_playing.remove(&pos) {
+                                    if let Some(a) = &self.audio {
+                                        a.stop_event(&prev);
+                                    }
+                                }
+                                if let Some(a) = &self.audio {
+                                    if let Some(track) = self.music_track.take() {
+                                        a.stop_event(&track);
+                                    }
+                                    let dx = pos.0 as f32 + 0.5 - self.player.pos.x;
+                                    let dy = pos.1 as f32 + 0.5 - (self.player.pos.y + PLAYER_EYE);
+                                    let dz = pos.2 as f32 + 0.5 - self.player.pos.z;
+                                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                                    let att = (1.0 - dist / 64.0).clamp(0.0, 1.0);
+                                    let vol = self.settings.sound_volume * self.settings.music_volume.max(0.35) * 1.4 * att;
+                                    if vol > 0.001 {
+                                        a.play(&event, vol, 1.0);
+                                    }
+                                }
+                                self.jukebox_playing.insert(pos, event);
+                                self.music_timer = self.music_timer.max(30.0);
+                            }
                         }
-                        1011 => self.jukebox_songs.retain(|p| *p != pos),
+                        1011 => {
+                            self.jukebox_songs.retain(|p| *p != pos);
+                            if let Some(ev) = self.jukebox_playing.remove(&pos) {
+                                if let Some(a) = &self.audio {
+                                    a.stop_event(&ev);
+                                }
+                            }
+                            if self.jukebox_playing.is_empty() {
+                                self.music_timer = 25.0 + self.rand_f() * 35.0;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -3048,6 +3304,12 @@ impl Game {
     pub fn apply_block_changes(&mut self, changes: Vec<(i32, i32, i32, u16)>) {
         if changes.is_empty() {
             return;
+        }
+        // Server block changes supersede any optimistic placement at the same position.
+        if let Some(p) = self.pending_place {
+            if changes.iter().any(|&(x, y, z, _)| x == p.x && y == p.y && z == p.z) {
+                self.pending_place = None;
+            }
         }
         // Keep only real changes in loaded chunks.
         let mut applied: Vec<(i32, i32, i32, u16)> = Vec::with_capacity(changes.len());
@@ -3270,6 +3532,20 @@ impl Game {
             }
             self.animate_remote_players(dt);
             self.animate_entities(dt);
+            // Expire unconfirmed optimistic block placements (revert the ghost block).
+            if let Some(p) = self.pending_place {
+                if p.ttl <= dt {
+                    self.pending_place = None;
+                    if self.get_world_block(p.x, p.y, p.z) == p.to {
+                        self.set_world_block(p.x, p.y, p.z, p.from);
+                    }
+                } else if let Some(pm) = self.pending_place.as_mut() {
+                    pm.ttl -= dt;
+                }
+            }
+            if !paused {
+                self.tick_background_music(dt);
+            }
             self.attack_cooldown = (self.attack_cooldown - dt).max(0.0);
             // Client-side particles: integrate velocity, gravity and drag; drop expired ones.
             if !self.particles.is_empty() {
@@ -3374,30 +3650,146 @@ impl Game {
         self.chunks.contains_key(&((x.floor() as i32).div_euclid(16), (z.floor() as i32).div_euclid(16)))
     }
 
-    fn is_solid_for_physics(&self, state: u16) -> bool {
-        if state == 0 {
-            return false;
-        }
-        let m = self.assets.state_model(state as u32, &self.registry);
-        if m.is_water || !m.is_full_cube {
-            return false;
-        }
-        let meta = self.registry.meta_of_state(state as u32);
-        meta.bounding_box == "block" && !self.registry.state_name(state as u32).contains("lava")
+    /// Collision boxes (local coordinates) for a world block position.
+    fn collision_boxes_at(&self, x: i32, y: i32, z: i32) -> &[crate::world::shapes::Aabb] {
+        let st = self.get_world_block(x, y, z) as u32;
+        self.registry.collisions.get(st)
     }
 
+    /// True if a player-sized AABB with feet at `pos` overlaps any block collision box.
     fn collides(&self, pos: Vec3) -> bool {
+        self.aabb_collides(pos.x, pos.y, pos.z, PLAYER_WIDTH * 0.5, PLAYER_HEIGHT)
+    }
+
+    fn aabb_collides(&self, x: f32, y: f32, z: f32, half: f32, height: f32) -> bool {
+        const EPS: f32 = 1e-5;
+        let min = [x - half, y, z - half];
+        let max = [x + half, y + height, z + half];
+        let bx0 = (min[0] + EPS).floor() as i32;
+        let bx1 = (max[0] - EPS).floor() as i32;
+        let by0 = (min[1] + EPS).floor() as i32;
+        let by1 = (max[1] - EPS).floor() as i32;
+        let bz0 = (min[2] + EPS).floor() as i32;
+        let bz1 = (max[2] - EPS).floor() as i32;
+        for by in by0..=by1 {
+            for bz in bz0..=bz1 {
+                for bx in bx0..=bx1 {
+                    for sh in self.collision_boxes_at(bx, by, bz) {
+                        let bmin = [bx as f32 + sh.min[0], by as f32 + sh.min[1], bz as f32 + sh.min[2]];
+                        let bmax = [bx as f32 + sh.max[0], by as f32 + sh.max[1], bz as f32 + sh.max[2]];
+                        if bmax[0] > min[0] + EPS
+                            && bmin[0] < max[0] - EPS
+                            && bmax[1] > min[1] + EPS
+                            && bmin[1] < max[1] - EPS
+                            && bmax[2] > min[2] + EPS
+                            && bmin[2] < max[2] - EPS
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Sweeps an AABB (feet at `pos`) along one axis by `delta`, returning the resolved
+    /// coordinate on that axis and whether a collision box blocked the movement.
+    fn clip_axis(&self, pos: Vec3, delta: f32, axis: usize, half: f32, height: f32) -> (f32, bool) {
+        const EPS: f32 = 1e-5;
+        let center = match axis {
+            0 => pos.x,
+            1 => pos.y,
+            _ => pos.z,
+        };
+        if delta == 0.0 {
+            return (center, false);
+        }
+        let min = [pos.x - half, pos.y, pos.z - half];
+        let max = [pos.x + half, pos.y + height, pos.z + half];
+        let (pmin, pmax) = if axis == 1 { (min[1], max[1]) } else if axis == 0 { (min[0], max[0]) } else { (min[2], max[2]) };
+        let mut best = delta;
+        let mut hit = false;
+        let mut bmin_blk = [0i32; 3];
+        let mut bmax_blk = [0i32; 3];
+        for a in 0..3 {
+            let (lo, hi) = if a == axis {
+                if delta > 0.0 {
+                    (pmin, pmax + delta)
+                } else {
+                    (pmin + delta, pmax)
+                }
+            } else {
+                (min[a], max[a])
+            };
+            bmin_blk[a] = (lo + EPS).floor() as i32;
+            bmax_blk[a] = (hi - EPS).floor() as i32;
+        }
+        for by in bmin_blk[1]..=bmax_blk[1] {
+            for bz in bmin_blk[2]..=bmax_blk[2] {
+                for bx in bmin_blk[0]..=bmax_blk[0] {
+                    for sh in self.collision_boxes_at(bx, by, bz) {
+                        let bmin = [bx as f32 + sh.min[0], by as f32 + sh.min[1], bz as f32 + sh.min[2]];
+                        let bmax = [bx as f32 + sh.max[0], by as f32 + sh.max[1], bz as f32 + sh.max[2]];
+                        // Overlap on the two axes we are not moving along.
+                        let mut ok = true;
+                        for a in 0..3 {
+                            if a == axis {
+                                continue;
+                            }
+                            if bmax[a] <= min[a] + EPS || bmin[a] >= max[a] - EPS {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        if delta > 0.0 {
+                            // Box must be ahead of (or touching) our leading edge.
+                            if bmin[axis] < pmax - EPS {
+                                continue;
+                            }
+                            let limit = bmin[axis] - pmax;
+                            if limit < best {
+                                best = limit;
+                                hit = true;
+                            }
+                        } else {
+                            if bmax[axis] > pmin + EPS {
+                                continue;
+                            }
+                            let limit = bmax[axis] - pmin;
+                            if limit > best {
+                                best = limit;
+                                hit = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if hit {
+            (center + best.max(if delta > 0.0 { 0.0 } else { delta }), true)
+        } else {
+            (center + delta, false)
+        }
+    }
+
+    /// True when any block overlapping the player-sized AABB at `pos` has the given block name.
+    fn player_touching_block(&self, pos: Vec3, name: &str) -> bool {
         let half = PLAYER_WIDTH * 0.5;
-        let min_x = (pos.x - half).floor() as i32;
-        let max_x = (pos.x + half - 1e-4).floor() as i32;
-        let min_y = pos.y.floor() as i32;
-        let max_y = (pos.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
-        let min_z = (pos.z - half).floor() as i32;
-        let max_z = (pos.z + half - 1e-4).floor() as i32;
-        for y in min_y..=max_y {
-            for z in min_z..=max_z {
-                for x in min_x..=max_x {
-                    if self.is_solid_for_physics(self.get_world_block(x, y, z)) {
+        let bx0 = (pos.x - half + 1e-4).floor() as i32;
+        let bx1 = (pos.x + half - 1e-4).floor() as i32;
+        let by0 = (pos.y + 1e-4).floor() as i32;
+        let by1 = (pos.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
+        let bz0 = (pos.z - half + 1e-4).floor() as i32;
+        let bz1 = (pos.z + half - 1e-4).floor() as i32;
+        for by in by0..=by1 {
+            for bz in bz0..=bz1 {
+                for bx in bx0..=bx1 {
+                    let st = self.get_world_block(bx, by, bz) as u32;
+                    if self.registry.state_name(st) == name {
                         return true;
                     }
                 }
@@ -3449,6 +3841,7 @@ impl Game {
             n.contains("ladder") || n.contains("vine") || n.contains("scaffolding")
         };
         let on_ladder = !p.in_water && (is_climbable(feet) || is_climbable(waist));
+        let in_cobweb = !p.in_water && self.player_touching_block(p.pos, "cobweb");
 
         self.tick_counter += 1;
         // Vanilla sprint state machine (ClientPlayerEntity.tickMovement): start by holding the
@@ -3469,12 +3862,12 @@ impl Game {
         }
         let sneaking = self.input.sneak && !p.flying;
         let can_sprint = self.food > 6 || p.can_fly;
-        if !p.sprinting && forward_now && !sneaking && !p.flying && !p.in_water && can_sprint {
+        if !p.sprinting && forward_now && !sneaking && !p.flying && !p.in_water && !in_cobweb && can_sprint {
             if self.input.sprint || (double_tap && p.on_ground) {
                 p.sprinting = true;
             }
         }
-        if p.sprinting && (!forward_now || sneaking || p.flying || !can_sprint || p.in_water) {
+        if p.sprinting && (!forward_now || sneaking || p.flying || !can_sprint || p.in_water || in_cobweb) {
             p.sprinting = false;
         }
         if p.flying {
@@ -3519,7 +3912,9 @@ impl Game {
             p.vel.y = p.vel.y.clamp(-3.0, 3.2);
             p.sprinting = false;
         } else {
-            let speed = if sneaking {
+            let speed = if in_cobweb {
+                1.0
+            } else if sneaking {
                 1.35
             } else if p.sprinting {
                 5.612
@@ -3535,57 +3930,104 @@ impl Game {
                 p.vel.x *= f;
                 p.vel.z *= f;
             }
-            // gravity (vanilla-like)
-            p.vel.y = (p.vel.y - 32.0 * dt) * (1.0 - 1.5 * dt);
+            // gravity (vanilla-like; cobwebs heavily damp both movement and falling)
+            let gravity = if in_cobweb { 8.0 } else { 32.0 };
+            p.vel.y = (p.vel.y - gravity * dt) * (1.0 - 1.5 * dt);
             p.vel.y = p.vel.y.clamp(-60.0, 40.0);
             if self.input.jump && p.on_ground {
-                p.vel.y = 9.0;
+                p.vel.y = if in_cobweb { 4.0 } else { 9.0 };
                 p.on_ground = false;
                 if p.sprinting {
                     p.vel.x += fwd.x * 1.2;
                     p.vel.z += fwd.z * 1.2;
                 }
             }
+            if in_cobweb {
+                p.vel.x *= 0.35;
+                p.vel.z *= 0.35;
+                if p.vel.y < 0.0 {
+                    p.vel.y *= 0.35;
+                }
+            }
         }
         p.sneaking = sneaking;
 
-        // Axis-separated movement with collision resolution.
+        // Axis-separated AABB sweep against the per-state collision shapes, with vanilla-style
+        // 0.6 block step-up for slabs/stairs and sneaking edge protection.
         let was_on_ground = p.on_ground;
         let pre_vel_y = p.vel.y;
         let old_pos = p.pos;
         let mut pos = p.pos;
         let mut vel = p.vel;
-        let mut hit_horiz = false;
+        let half = PLAYER_WIDTH * 0.5;
         let dx = vel.x * dt;
-        pos.x += dx;
-        if self.collides(pos) {
-            pos.x = p.pos.x;
-            vel.x = 0.0;
-            hit_horiz = true;
-        }
-        let dz = vel.z * dt;
-        pos.z += dz;
-        if self.collides(pos) {
-            pos.z = p.pos.z;
-            vel.z = 0.0;
-            hit_horiz = true;
-        }
         let dy = vel.y * dt;
-        pos.y += dy;
+        let dz = vel.z * dt;
+
+        // Vertical first so landing/ceiling contacts snap to the exact surface.
+        let (ny, hit_y) = self.clip_axis(pos, dy, 1, half, PLAYER_HEIGHT);
+        pos.y = ny;
         let mut on_ground = false;
-        if self.collides(pos) {
-            pos.y = p.pos.y;
-            if vel.y < 0.0 {
+        if hit_y {
+            if dy < 0.0 {
                 on_ground = true;
             }
             vel.y = 0.0;
         }
-        // Ground probe when resting on a surface.
-        if !on_ground && vel.y <= 0.0 {
-            let probe = v3(pos.x, pos.y - 0.02, pos.z);
-            if self.collides(probe) {
-                on_ground = true;
+        // Horizontal X and Z.
+        let (nx, _) = self.clip_axis(pos, dx, 0, half, PLAYER_HEIGHT);
+        pos.x = nx;
+        let (nz, _) = self.clip_axis(pos, dz, 2, half, PLAYER_HEIGHT);
+        pos.z = nz;
+        let stopped_x = (nx - old_pos.x).abs() + 1e-4 < dx.abs();
+        let stopped_z = (nz - old_pos.z).abs() + 1e-4 < dz.abs();
+        if stopped_x {
+            vel.x = 0.0;
+        }
+        if stopped_z {
+            vel.z = 0.0;
+        }
+        let mut hit_horiz = stopped_x || stopped_z;
+
+        // Step up onto slabs/stairs (up to 0.6) when a grounded horizontal move is blocked.
+        if hit_horiz && (was_on_ground || on_ground) && !sneaking && !p.flying && !in_cobweb && wish.length() > 0.01 {
+            let (try_y, _) = self.clip_axis(old_pos, 0.6, 1, half, PLAYER_HEIGHT);
+            if try_y > old_pos.y + 0.01 {
+                let raised = v3(old_pos.x, try_y, old_pos.z);
+                let (sx, _) = self.clip_axis(raised, dx, 0, half, PLAYER_HEIGHT);
+                let mut cpos = v3(sx, try_y, old_pos.z);
+                let (sz, _) = self.clip_axis(cpos, dz, 2, half, PLAYER_HEIGHT);
+                cpos.z = sz;
+                let gain = ((cpos.x - old_pos.x).abs() - (pos.x - old_pos.x).abs())
+                    + ((cpos.z - old_pos.z).abs() - (pos.z - old_pos.z).abs());
+                if gain > 0.005 {
+                    let drop = try_y - old_pos.y + 0.02;
+                    let (ly, hit_drop) = self.clip_axis(cpos, -drop, 1, half, PLAYER_HEIGHT);
+                    if hit_drop && ly > old_pos.y + 0.01 {
+                        pos = v3(cpos.x, ly, cpos.z);
+                        vel.y = 0.0;
+                        on_ground = true;
+                        hit_horiz = false;
+                        vel.x = p.vel.x;
+                        vel.z = p.vel.z;
+                    }
+                }
             }
+        }
+
+        // Sneaking must not let the player walk off an edge (vanilla sneak edge guard).
+        if sneaking && was_on_ground && !p.flying && (dx.abs() > 1e-4 || dz.abs() > 1e-4) {
+            if !self.aabb_collides(pos.x, pos.y - 0.61, pos.z, half, 0.6) {
+                pos.x = old_pos.x;
+                pos.z = old_pos.z;
+                vel.x = 0.0;
+                vel.z = 0.0;
+            }
+        }
+
+        // Ground probe when resting on a surface.
+        if !on_ground && vel.y <= 0.0 && self.aabb_collides(pos.x, pos.y - 0.02, pos.z, half, PLAYER_HEIGHT) {
+            on_ground = true;
         }
         // A horizontal collision cancels sprinting (vanilla horizontalCollision).
         if p.sprinting && hit_horiz {
@@ -4275,6 +4717,50 @@ impl Game {
                 let seq = self.next_sequence();
                 w.varint(seq);
                 self.send_packet(play_c2s::USE_ITEM_ON, w.into_inner());
+                // Client-side placement prediction: show the new block immediately; the server
+                // block update confirms/adjusts it (or the TTL reverts if the server rejects it).
+                if let Some(st) = self.registry.default_state(&held_name).filter(|&s| s != 0) {
+                    let target_state = self.get_world_block(t.x, t.y, t.z);
+                    let target_name = self.registry.state_name(target_state as u32).to_string();
+                    let target_replaceable = target_state == 0
+                        || self.registry.meta_of_state(target_state as u32).bounding_box == "empty";
+                    let may_place = !is_interactive_block_name(&target_name) || self.player.sneaking;
+                    if may_place {
+                        let (px, py, pz) = if target_replaceable {
+                            (t.x, t.y, t.z)
+                        } else {
+                            match t.face {
+                                0 => (t.x, t.y - 1, t.z),
+                                1 => (t.x, t.y + 1, t.z),
+                                2 => (t.x, t.y, t.z - 1),
+                                3 => (t.x, t.y, t.z + 1),
+                                4 => (t.x - 1, t.y, t.z),
+                                _ => (t.x + 1, t.y, t.z),
+                            }
+                        };
+                        let cur = self.get_world_block(px, py, pz);
+                        let cur_replaceable = cur == 0
+                            || self.registry.meta_of_state(cur as u32).bounding_box == "empty";
+                        let half = PLAYER_WIDTH * 0.5;
+                        let overlap_player = (px as f32) < self.player.pos.x + half
+                            && (px as f32 + 1.0) > self.player.pos.x - half
+                            && (py as f32) < self.player.pos.y + PLAYER_HEIGHT
+                            && (py as f32 + 1.0) > self.player.pos.y
+                            && (pz as f32) < self.player.pos.z + half
+                            && (pz as f32 + 1.0) > self.player.pos.z - half;
+                        let chunk_ok = self
+                            .chunks
+                            .get(&(px.div_euclid(16), pz.div_euclid(16)))
+                            .map(|c| py >= c.min_y && py < c.min_y + c.height)
+                            .unwrap_or(false);
+                        if cur_replaceable && !overlap_player && chunk_ok {
+                            let from = cur;
+                            let to = st as u16;
+                            self.apply_block_changes(vec![(px, py, pz, to)]);
+                            self.pending_place = Some(PendingPlace { x: px, y: py, z: pz, from, to, ttl: 0.6 });
+                        }
+                    }
+                }
                 let mut sw = Writer::new();
                 sw.varint(hand);
                 self.send_packet(play_c2s::SWING, sw.into_inner());
@@ -4333,19 +4819,23 @@ impl Game {
             return;
         }
         for i in 0..9 {
-            self.hotbar[i] = match self.inventory.player_slots.get(36 + i).and_then(|s| s.item) {
-                Some(it) => {
-                    let name = self.registry.item_name(it.item_id);
-                    if name == "air" || name.is_empty() {
-                        None
-                    } else {
-                        Some(ItemStack {
-                            item: name.to_string(),
-                            item_id: it.item_id,
-                            count: it.count.clamp(1, 255) as u8,
-                        })
+            self.hotbar[i] = match self.inventory.player_slots.get(36 + i) {
+                Some(sd) => match sd.item {
+                    Some(it) => {
+                        let name = self.registry.item_name(it.item_id);
+                        if name == "air" || name.is_empty() {
+                            None
+                        } else {
+                            Some(ItemStack {
+                                item: name.to_string(),
+                                item_id: it.item_id,
+                                count: it.count.clamp(1, 255) as u8,
+                                extras: sd.extras.clone(),
+                            })
+                        }
                     }
-                }
+                    None => None,
+                },
                 None => None,
             };
         }
@@ -4679,6 +5169,7 @@ impl Game {
             item: item_name.to_string(),
             item_id,
             count: 1,
+            extras: crate::mc::slot::SlotExtras::default(),
         });
         if self.creative {
             let mut w = Writer::new();
@@ -5165,8 +5656,10 @@ impl Game {
         }
 
         // ----- dropped items, projectiles and experience orbs -----
-        let mut item_requests: Vec<(f64, f64, f64, f32, f32, String, bool)> = Vec::new();
+        let mut item_requests: Vec<(f64, f64, f64, f32, f32, String, bool, Option<crate::mc::slot::SlotExtras>)> = Vec::new();
         let mut block_ent_requests: Vec<(f64, f64, f64, u16)> = Vec::new();
+        let mut special_entities: Vec<(String, [f32; 3], f32)> = Vec::new();
+        let mut frame_reqs: Vec<([f32; 3], f32, f32, Option<(String, crate::mc::slot::SlotExtras)>, u8, bool, u8, u8)> = Vec::new();
         for e in self.entities.values() {
             let ex = e.prev_x + (e.x - e.prev_x) * alpha;
             let ey = e.prev_y + (e.y - e.prev_y) * alpha;
@@ -5177,6 +5670,54 @@ impl Game {
             } else if bty == "minecraft:tnt" {
                 if let Some(st) = self.registry.default_state("tnt") {
                     block_ent_requests.push((ex, ey, ez, st as u16));
+                }
+            }
+            // Special non-mob entities using their own entity textures.
+            let special = match bty {
+                "minecraft:shulker_bullet" => Some(("entity/shulker/spark", 0.05f32, 0.16f32)),
+                "minecraft:llama_spit" => Some(("entity/llama/spit", 0.05, 0.15)),
+                "minecraft:evoker_fangs" => Some(("entity/illager/evoker_fangs", 0.32, 0.42)),
+                "minecraft:fishing_bobber" => Some(("entity/fishing_hook", 0.0, 0.11)),
+                _ => None,
+            };
+            if let Some((tex, yoff, half)) = special {
+                let dx = ex - eye.x as f64;
+                let dy = ey - eye.y as f64;
+                let dz = ez - eye.z as f64;
+                if dx * dx + dy * dy + dz * dz <= 64.0 * 64.0 {
+                    special_entities.push((tex.to_string(), [ex as f32, ey as f32 + yoff, ez as f32], half));
+                }
+            }
+            if bty == "minecraft:item_frame" || bty == "minecraft:glow_item_frame" {
+                let dx = ex - eye.x as f64;
+                let dy = ey - eye.y as f64;
+                let dz = ez - eye.z as f64;
+                if dx * dx + dy * dy + dz * dz <= 64.0 * 64.0 {
+                    let (sky, blk) = self.light_at_pos(ex, ey, ez);
+                    let rotation = e
+                        .mints
+                        .iter()
+                        .find(|(i, v)| *i == 9 && (0..=7).contains(v))
+                        .map(|(_, v)| *v as u8)
+                        .unwrap_or(0);
+                    let item = e.item.and_then(|slot| {
+                        let name = self.registry.item_name(slot.item_id).to_string();
+                        if name.is_empty() || name == "air" {
+                            None
+                        } else {
+                            Some((name, e.item_extras.clone()))
+                        }
+                    });
+                    frame_reqs.push((
+                        [ex as f32, ey as f32, ez as f32],
+                        e.yaw,
+                        e.pitch,
+                        item,
+                        rotation,
+                        bty == "minecraft:glow_item_frame",
+                        sky,
+                        blk,
+                    ));
                 }
             }
             let ty = if e.orb { "minecraft:experience_orb" } else { self.entity_type_name(e.type_id) };
@@ -5192,7 +5733,7 @@ impl Game {
                 if dx * dx + dy * dy + dz * dz > 64.0 * 64.0 {
                     continue;
                 }
-                item_requests.push((ex, ey, ez, e.age, e.id as f32, name, false));
+                item_requests.push((ex, ey, ez, e.age, e.id as f32, name, false, Some(e.item_extras.clone())));
             } else if let Some(item_name) = crate::render::entities::projectile_item(ty) {
                 let dx = ex - eye.x as f64;
                 let dy = ey - eye.y as f64;
@@ -5200,13 +5741,19 @@ impl Game {
                 if dx * dx + dy * dy + dz * dz > 96.0 * 96.0 {
                     continue;
                 }
-                item_requests.push((ex, ey, ez, e.age, e.id as f32, item_name.to_string(), true));
+                item_requests.push((ex, ey, ez, e.age, e.id as f32, item_name.to_string(), true, None));
             }
         }
         let mut draws: Vec<crate::render::entities::DroppedItemDraw> = Vec::with_capacity(item_requests.len());
-        for (x, y, z, age, idf, name, billboard) in item_requests {
+        for (x, y, z, age, idf, name, billboard, extras) in item_requests {
             let is_block = !billboard && self.registry.default_state(&name).is_some();
-            let sprite_uv = if is_block { None } else { self.item_uv(&name) };
+            let sprite_uv = if is_block {
+                None
+            } else if let Some(ex) = extras.as_ref() {
+                self.item_uv_with_extras(&name, ex)
+            } else {
+                self.item_uv(&name)
+            };
             let (sky, blk) = self.light_at_pos(x, y + 0.25, z);
             let bob = if billboard { 0.0 } else { ((age * 2.2 + idf * 1.31) as f64).sin() * 0.045 };
             let spin = age * 2.4 + idf * 1.3;
@@ -5225,6 +5772,55 @@ impl Game {
             draws.push(crate::render::entities::DroppedItemDraw { center, spin, item_name: name, sprite_uv, sky, block: blk, billboard, size });
         }
         let mut world_items = crate::render::entities::build_dropped_items(&self.assets, &self.registry, &draws, vright.to_array(), vup.to_array());
+        if !special_entities.is_empty() || !frame_reqs.is_empty() {
+            let mut emesh = crate::render::HandBlockMesh::default();
+            for (tex, center, half) in special_entities {
+                let layer = self.assets.texture_layer(&tex);
+                let (sky, blk) = self.light_at_pos(center[0] as f64, center[1] as f64, center[2] as f64);
+                crate::render::entities::append_atlas_billboard(
+                    layer,
+                    center,
+                    half,
+                    vright.to_array(),
+                    vup.to_array(),
+                    sky,
+                    blk,
+                    &mut emesh,
+                );
+            }
+            let wood_layer = self.assets.texture_layer("block/birch_planks");
+            let mut frame_draws = Vec::new();
+            for (center, yaw, pitch, item, rotation, glow, sky, blk) in frame_reqs {
+                let yr = yaw.to_radians();
+                let pr = pitch.to_radians();
+                let right = [yr.cos(), 0.0, yr.sin()];
+                let normal = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+                let up = [
+                    normal[1] * right[2] - normal[2] * right[1],
+                    normal[2] * right[0] - normal[0] * right[2],
+                    normal[0] * right[1] - normal[1] * right[0],
+                ];
+                let item_uv = item.and_then(|(name, extras)| self.item_uv_with_extras(&name, &extras));
+                let back_tex = if glow { "block/glow_item_frame" } else { "block/item_frame" };
+                frame_draws.push(crate::render::entities::ItemFrameDraw {
+                    center,
+                    right,
+                    up,
+                    normal,
+                    back_layer: self.assets.texture_layer(back_tex),
+                    wood_layer,
+                    item_uv,
+                    rotation,
+                    sky,
+                    block_l: blk,
+                });
+            }
+            crate::render::entities::append_item_frames(&frame_draws, &mut emesh);
+            match world_items.as_mut() {
+                Some(w) => crate::render::entities::merge_item_mesh(w, &emesh),
+                None => world_items = Some(emesh),
+            }
+        }
         if !block_ent_requests.is_empty() {
             let mut bmesh = crate::render::HandBlockMesh::default();
             for (x, y, z, st) in block_ent_requests {
@@ -6200,13 +6796,27 @@ impl Game {
     }
 
     fn item_uv(&mut self, item_name: &str) -> Option<[f32; 4]> {
-        if let Some(&slot) = self.item_tiles.get(item_name) {
+        self.item_uv_key(item_name, item_name, None, false)
+    }
+
+    fn item_uv_with_extras(&mut self, item_name: &str, extras: &crate::mc::slot::SlotExtras) -> Option<[f32; 4]> {
+        let key = extras.icon_cache_key(item_name);
+        if let Some(&slot) = self.item_tiles.get(&key) {
+            return Some(crate::render::entities::item_tile_uv(slot));
+        }
+        let tint = extras.layer0_tint_for(item_name);
+        let glint = extras.glint();
+        self.item_uv_key(&key, item_name, tint, glint)
+    }
+
+    fn item_uv_key(&mut self, key: &str, item_name: &str, tint: Option<[u8; 3]>, glint: bool) -> Option<[f32; 4]> {
+        if let Some(&slot) = self.item_tiles.get(key) {
             return Some(crate::render::entities::item_tile_uv(slot));
         }
         if self.item_tiles.len() as u32 >= crate::render::entities::ITEM_ATLAS_SLOTS {
             return None;
         }
-        let (w, h, rgba) = self.assets.item_icon(&self.registry, item_name)?;
+        let (w, h, rgba) = self.assets.item_icon_variant(&self.registry, item_name, tint, glint)?;
         let data = if w == 32 && h == 32 {
             rgba
         } else {
@@ -6224,9 +6834,53 @@ impl Game {
         };
         let slot = self.next_item_tile % crate::render::entities::ITEM_ATLAS_SLOTS;
         self.next_item_tile += 1;
-        self.item_tiles.insert(item_name.to_string(), slot);
+        self.item_tiles.insert(key.to_string(), slot);
         self.item_tile_uploads.push(crate::render::ItemTileUpload { slot, rgba: data });
         Some(crate::render::entities::item_tile_uv(slot))
+    }
+
+    /// Vanilla-style background music: picks a dimension-appropriate music event after a random
+    /// delay, pauses while a jukebox record plays, and rotates tracks with a long cooldown.
+    fn tick_background_music(&mut self, dt: f32) {
+        if !self.jukebox_playing.is_empty() {
+            self.music_timer = self.music_timer.max(20.0);
+            return;
+        }
+        self.music_timer -= dt;
+        if self.music_timer > 0.0 {
+            return;
+        }
+        let dim = self.dimension_name();
+        let event = if self.creative {
+            "music.creative"
+        } else if dim.contains("nether") {
+            const NETHER: [&str; 5] = [
+                "music.nether.nether_wastes",
+                "music.nether.crimson_forest",
+                "music.nether.warped_forest",
+                "music.nether.soul_sand_valley",
+                "music.nether.basalt_deltas",
+            ];
+            NETHER[(self.rand_f() * NETHER.len() as f32) as usize % NETHER.len()]
+        } else if dim.contains("end") {
+            "music.end"
+        } else {
+            "music.game"
+        };
+        self.music_timer = 210.0 + self.rand_f() * 240.0;
+        let vol = self.settings.music_volume;
+        if vol <= 0.01 {
+            return;
+        }
+        if let Some(a) = &self.audio {
+            if !a.available {
+                return;
+            }
+            if let Some(prev) = self.music_track.replace(event.to_string()) {
+                a.stop_event(&prev);
+            }
+            a.play(event, vol * 0.9, 1.0);
+        }
     }
 
     /// Lightweight per-frame entity smoothing (age, hurt flash, swing, death and walk cycle).
@@ -7044,7 +7698,8 @@ impl Game {
 
     /// Offhand stack (player inventory slot 45 in the player screen handler).
     pub fn offhand_stack(&self) -> Option<ItemStack> {
-        let it = self.inventory.player_slots.get(45)?.item?;
+        let sd = self.inventory.player_slots.get(45)?;
+        let it = sd.item?;
         if it.count <= 0 {
             return None;
         }
@@ -7052,13 +7707,26 @@ impl Game {
         if name.is_empty() || name == "air" {
             return None;
         }
-        Some(ItemStack { item: name.to_string(), item_id: it.item_id, count: it.count.clamp(1, 255) as u8 })
+        Some(ItemStack {
+            item: name.to_string(),
+            item_id: it.item_id,
+            count: it.count.clamp(1, 255) as u8,
+            extras: sd.extras.clone(),
+        })
     }
 
     fn hand_item_render(&mut self, s: &ItemStack) -> Option<crate::render::HandItemRender> {
-        let base = self.held_render(Some((s.item_id, s.count as i32)))?;
-        let kind = if base.block_state.is_some() { 3 } else { hand_item_kind(&s.item) };
-        Some(crate::render::HandItemRender { block_state: base.block_state, sprite_uv: base.sprite_uv, kind })
+        if let Some(state) = self.registry.default_state(&s.item) {
+            if !self.assets.state_model(state, &self.registry).quads.is_empty() {
+                return Some(crate::render::HandItemRender { block_state: Some(state as u16), sprite_uv: None, kind: 3 });
+            }
+        }
+        let uv = self.item_uv_with_extras(&s.item, &s.extras)?;
+        Some(crate::render::HandItemRender {
+            block_state: None,
+            sprite_uv: Some(uv),
+            kind: hand_item_kind(&s.item),
+        })
     }
 
     /// Vanilla HeldItemRenderer.updateHeldItems: tracks the displayed main/offhand stacks and
@@ -7377,7 +8045,9 @@ fn mat4_view_bob(tx: f32, ty: f32, rz_deg: f32, rx_deg: f32) -> Mat4 {
 fn stack_eq(a: &Option<ItemStack>, b: &Option<ItemStack>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => x.item == y.item && x.count == y.count,
+        (Some(x), Some(y)) => {
+            x.item == y.item && x.count == y.count && x.extras.visual_key() == y.extras.visual_key()
+        }
         _ => false,
     }
 }

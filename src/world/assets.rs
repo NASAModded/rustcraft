@@ -44,6 +44,7 @@ pub enum TintKind {
     Birch,
     Spruce,
     Water,
+    Dye([u8; 3]),
 }
 
 impl TintKind {
@@ -55,9 +56,18 @@ impl TintKind {
             TintKind::Birch => [142, 180, 96],
             TintKind::Spruce => [88, 140, 102],
             TintKind::Water => [63, 118, 228],
+            TintKind::Dye(c) => c,
         }
     }
 }
+
+/// Vanilla dye colours in registry order (0 = white .. 15 = black).
+pub const DYE_COLORS: [[u8; 3]; 16] = [
+    [0xf9, 0xff, 0xfe], [0xf9, 0x80, 0x1d], [0xc7, 0x4e, 0xbd], [0x3a, 0xb3, 0xda],
+    [0xfe, 0xd8, 0x3d], [0x80, 0xc7, 0x1f], [0xf3, 0x8b, 0xaa], [0x47, 0x4f, 0x52],
+    [0x9d, 0x9d, 0x97], [0x16, 0x9c, 0x9c], [0x89, 0x32, 0xb8], [0x3c, 0x44, 0xaa],
+    [0x83, 0x54, 0x32], [0x5e, 0x7c, 0x16], [0xb0, 0x2e, 0x26], [0x1d, 0x1d, 0x21],
+];
 
 #[derive(Debug, Clone)]
 pub struct BakedQuad {
@@ -153,6 +163,24 @@ pub(crate) fn parse_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         other => bail!("unsupported PNG colour type {other:?}"),
     }
     Ok((w, h, out))
+}
+
+/// Adds a soft purple diagonal sheen to an item icon for enchanted items.
+fn apply_icon_glint(rgba: &mut [u8], w: u32, h: u32) {
+    let gl = [226.0f32, 186.0f32, 255.0f32];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if rgba[i + 3] == 0 {
+                continue;
+            }
+            let band = (((x as f32) * 0.34 + (y as f32) * 0.2).sin() * 0.5 + 0.5).powi(2);
+            let a = 0.18 + 0.42 * band;
+            for c in 0..3 {
+                rgba[i + c] = (rgba[i + c] as f32 * (1.0 - a) + gl[c] * a).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 fn resize_nearest(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
@@ -353,6 +381,45 @@ impl Assets {
                 if all_names.contains(&format!("assets/minecraft/textures/{path}.png")) {
                     texture_paths.insert(path);
                 }
+            }
+        }
+        // Block-entity / entity-rendered block textures (shulker boxes, beds, banners, pots, bell
+        // body and the default mob/player skins used for heads).
+        for n in &all_names {
+            if let Some(p) = n.strip_prefix("assets/minecraft/textures/").and_then(|p| p.strip_suffix(".png")) {
+                if p.starts_with("entity/banner/")
+                    || p.starts_with("entity/shulker/")
+                    || p.starts_with("entity/bed/")
+                    || p.starts_with("entity/decorated_pot/")
+                {
+                    texture_paths.insert(p.to_string());
+                }
+            }
+        }
+        for path in [
+            "entity/banner_base",
+            "entity/bell/bell_body",
+            "entity/skeleton/skeleton",
+            "entity/skeleton/wither_skeleton",
+            "entity/zombie/zombie",
+            "entity/creeper/creeper",
+            "entity/enderdragon/dragon",
+            "entity/piglin/piglin",
+            "entity/player/wide/steve",
+            "entity/shulker/spark",
+            "entity/llama/spit",
+            "entity/illager/evoker_fangs",
+            "entity/fishing_hook",
+            "block/item_frame",
+            "block/glow_item_frame",
+        ] {
+            if all_names.contains(&format!("assets/minecraft/textures/{path}.png")) {
+                texture_paths.insert(path.to_string());
+            }
+        }
+        for n in &all_names {
+            if let Some(p) = n.strip_prefix("assets/minecraft/textures/painting/").and_then(|p| p.strip_suffix(".png")) {
+                texture_paths.insert(format!("painting/{p}"));
             }
         }
         let mut layer_paths: Vec<String> = texture_paths.into_iter().collect();
@@ -731,6 +798,70 @@ impl Assets {
                 };
             }
         }
+        // Shulker boxes, banners and heads are block-entity/entity-rendered in vanilla; their
+        // block models are empty particle-only stubs.
+        if let Some(quads) = self.shulker_quads(&block_name) {
+            return BakedState {
+                quads,
+                is_opaque: true,
+                is_full_cube: true,
+                is_water: false,
+                is_air: false,
+                emissive: false,
+                is_cross: false,
+                block: block_idx,
+            };
+        }
+        if let Some(quads) = self.banner_quads(&block_name, &props) {
+            return BakedState {
+                quads,
+                is_opaque: false,
+                is_full_cube: false,
+                is_water: false,
+                is_air: false,
+                emissive: false,
+                is_cross: false,
+                block: block_idx,
+            };
+        }
+        if let Some(quads) = self.skull_quads(&block_name, &props) {
+            return BakedState {
+                quads,
+                is_opaque: false,
+                is_full_cube: false,
+                is_water: false,
+                is_air: false,
+                emissive: false,
+                is_cross: false,
+                block: block_idx,
+            };
+        }
+        if let Some(quads) = self.bed_quads(&block_name, &props) {
+            return BakedState {
+                quads,
+                is_opaque: false,
+                is_full_cube: false,
+                is_water: false,
+                is_air: false,
+                emissive: false,
+                is_cross: false,
+                block: block_idx,
+            };
+        }
+        if block_name == "decorated_pot" {
+            if let Some(quads) = self.pot_quads() {
+                return BakedState {
+                    quads,
+                    is_opaque: false,
+                    is_full_cube: false,
+                    is_water: false,
+                    is_air: false,
+                    emissive: false,
+                    is_cross: false,
+                    block: block_idx,
+                };
+            }
+        }
         let mut defs: Vec<ModelDef> = Vec::new();
         if let Some(bs) = self.blockstates.get(&block_name) {
             resolve_blockstate(bs, &props, &mut defs);
@@ -756,6 +887,9 @@ impl Assets {
             }
             apply_model_def_rotation(&mut qs, def.x, def.y);
             quads.extend(qs);
+        }
+        if block_name == "bell" {
+            self.append_bell_body(&mut quads);
         }
         // Some vanilla blocks (chests, signs, banners, ...) use entity renderers.
         if quads.is_empty() {
@@ -790,6 +924,265 @@ impl Assets {
 
     /// Loads an item sprite for HUD rendering from the vanilla `textures/item` or
     /// `textures/block` folders (or from an item model's layer0 texture).
+    /// Appends a quad with explicit normalized UVs (within the layer's atlas tile).
+    fn push_uv_quad(
+        &self,
+        out: &mut Vec<BakedQuad>,
+        layer: u32,
+        pos: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        tint: TintKind,
+    ) {
+        let mut atlas_uv = [[0.0f32; 2]; 4];
+        for i in 0..4 {
+            atlas_uv[i] = self.atlas_uv(layer, uv[i][0], uv[i][1]);
+        }
+        out.push(BakedQuad { pos, uv: atlas_uv, layer, cull: None, tint });
+    }
+
+    /// Synthetic bed model (the vanilla block model is an empty particle stub; the bed itself is
+    /// entity-rendered from `entity/bed/<color>.png`).
+    fn bed_quads(&self, block_name: &str, props: &[(&str, &str)]) -> Option<Vec<BakedQuad>> {
+        let color = block_name.strip_suffix("_bed")?;
+        let layer = *self.layer_map.get(&format!("entity/bed/{color}"))?;
+        let head = props.iter().any(|(k, v)| *k == "part" && *v == "head");
+        let facing = props.iter().find(|(k, _)| *k == "facing").map(|(_, v)| *v).unwrap_or("north");
+        let y_deg = match facing {
+            "east" => 90.0,
+            "south" => 0.0,
+            "west" => 270.0,
+            _ => 180.0,
+        };
+        let mut quads = Vec::new();
+        let (x0, x1, z0, z1) = (0.0f32, 1.0f32, 0.0f32, 1.0f32);
+        let y1 = 9.0 / 16.0;
+        let (u0, v0, u1, v1) = if head {
+            (0.0, 0.0, 28.0 / 64.0, 22.0 / 64.0)
+        } else {
+            (0.0, 28.0 / 64.0, 28.0 / 64.0, 43.0 / 64.0)
+        };
+        // Top face (pillow at the head block's outer edge; canonical facing=south).
+        self.push_uv_quad(
+            &mut quads,
+            layer,
+            [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]],
+            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            TintKind::None,
+        );
+        // Side faces sample the wood frame region of the bed texture.
+        let (su0, sv0, su1, sv1) = (28.0 / 64.0, 6.0 / 64.0, 43.0 / 64.0, 21.0 / 64.0);
+        let sides: [([[f32; 3]; 4], [[f32; 2]; 4]); 4] = [
+            ([[x0, 0.0, z1], [x1, 0.0, z1], [x1, y1, z1], [x0, y1, z1]], [[su0, sv1], [su1, sv1], [su1, sv0], [su0, sv0]]),
+            ([[x1, 0.0, z0], [x0, 0.0, z0], [x0, y1, z0], [x1, y1, z0]], [[su0, sv1], [su1, sv1], [su1, sv0], [su0, sv0]]),
+            ([[x0, 0.0, z0], [x0, 0.0, z1], [x0, y1, z1], [x0, y1, z0]], [[su0, sv1], [su1, sv1], [su1, sv0], [su0, sv0]]),
+            ([[x1, 0.0, z1], [x1, 0.0, z0], [x1, y1, z0], [x1, y1, z1]], [[su0, sv1], [su1, sv1], [su1, sv0], [su0, sv0]]),
+        ];
+        for (p, uv) in sides {
+            self.push_uv_quad(&mut quads, layer, p, uv, TintKind::None);
+        }
+        rotate_quads_y_deg(&mut quads, y_deg);
+        Some(quads)
+    }
+
+    /// Synthetic decorated pot (two stacked boxes; base terracotta + side texture).
+    fn pot_quads(&self) -> Option<Vec<BakedQuad>> {
+        let side = *self.layer_map.get("entity/decorated_pot/decorated_pot_side")?;
+        let base = *self.layer_map.get("entity/decorated_pot/decorated_pot_base")?;
+        let mut quads = Vec::new();
+        let mut add_box = |layer: u32, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| {
+            let p = |x: f32, y: f32, z: f32| [x, y, z];
+            let uvs = [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+            self.push_uv_quad(&mut quads, layer, [p(x0, y0, z1), p(x1, y0, z1), p(x1, y1, z1), p(x0, y1, z1)], uvs, TintKind::None);
+            self.push_uv_quad(&mut quads, layer, [p(x1, y0, z0), p(x0, y0, z0), p(x0, y1, z0), p(x1, y1, z0)], uvs, TintKind::None);
+            self.push_uv_quad(&mut quads, layer, [p(x0, y0, z0), p(x0, y0, z1), p(x0, y1, z1), p(x0, y1, z0)], uvs, TintKind::None);
+            self.push_uv_quad(&mut quads, layer, [p(x1, y0, z1), p(x1, y0, z0), p(x1, y1, z0), p(x1, y1, z1)], uvs, TintKind::None);
+            self.push_uv_quad(&mut quads, layer, [p(x0, y1, z1), p(x1, y1, z1), p(x1, y1, z0), p(x0, y1, z0)], uvs, TintKind::None);
+            self.push_uv_quad(&mut quads, layer, [p(x0, y0, z0), p(x1, y0, z0), p(x1, y0, z1), p(x0, y0, z1)], uvs, TintKind::None);
+        };
+        add_box(side, 2.0 / 16.0, 0.0, 2.0 / 16.0, 14.0 / 16.0, 13.0 / 16.0, 14.0 / 16.0);
+        add_box(base, 3.0 / 16.0, 13.0 / 16.0, 3.0 / 16.0, 13.0 / 16.0, 1.0, 13.0 / 16.0);
+        Some(quads)
+    }
+
+    /// Appends the entity-rendered bell body to the jar's bell frame model.
+    fn append_bell_body(&self, quads: &mut Vec<BakedQuad>) {
+        let Some(&layer) = self.layer_map.get("entity/bell/bell_body") else { return };
+        push_tex_cube_quads_wh(
+            quads,
+            self,
+            layer,
+            [5.0, 4.0, 5.0],
+            [11.0, 11.0, 11.0],
+            0.0,
+            0.0,
+            32.0,
+            32.0,
+        );
+    }
+
+    /// Synthetic vanilla-style shulker box cube (the blockstate model only carries a particle
+    /// texture in the vanilla jar; the box itself is entity-rendered from `entity/shulker/`).
+    fn shulker_quads(&self, block_name: &str) -> Option<Vec<BakedQuad>> {
+        if block_name != "shulker_box" && !block_name.ends_with("_shulker_box") {
+            return None;
+        }
+        let color = block_name.strip_suffix("_shulker_box").unwrap_or("");
+        let tex = if block_name == "shulker_box" || color.is_empty() {
+            "entity/shulker/shulker".to_string()
+        } else {
+            format!("entity/shulker/shulker_{color}")
+        };
+        if !self.layer_map.contains_key(&tex) {
+            return None;
+        }
+        let layer = self.texture_layer(&tex);
+        let mut quads = Vec::new();
+        push_tex_cube_quads_wh(
+            &mut quads,
+            self,
+            layer,
+            [1.0, 0.0, 1.0],
+            [15.0, 16.0, 15.0],
+            0.0,
+            0.0,
+            64.0,
+            64.0,
+        );
+        Some(quads)
+    }
+
+    fn banner_quads(&self, block_name: &str, props: &[(&str, &str)]) -> Option<Vec<BakedQuad>> {
+        let (color_name, wall) = if let Some(c) = block_name.strip_suffix("_wall_banner") {
+            (c, true)
+        } else if let Some(c) = block_name.strip_suffix("_banner") {
+            (c, false)
+        } else {
+            return None;
+        };
+        let dye_idx = match color_name {
+            "white" => 0,
+            "orange" => 1,
+            "magenta" => 2,
+            "light_blue" => 3,
+            "yellow" => 4,
+            "lime" => 5,
+            "pink" => 6,
+            "gray" => 7,
+            "light_gray" => 8,
+            "cyan" => 9,
+            "purple" => 10,
+            "blue" => 11,
+            "brown" => 12,
+            "green" => 13,
+            "red" => 14,
+            "black" => 15,
+            _ => return None,
+        };
+        let base_layer = *self.layer_map.get("entity/banner_base")?;
+        let tint = TintKind::Dye(DYE_COLORS[dye_idx]);
+        let mut quads: Vec<BakedQuad> = Vec::new();
+        // Banner cloth: square 42x42 px region of banner_base mapped onto a ~0.82 x 1.6 block
+        // flag. Two quads so both faces read the pattern the right way round.
+        let (x0, x1) = (0.09f32, 0.91f32);
+        let (y0, y1) = if wall { (0.55f32, 2.10f32) } else { (0.42f32, 1.98f32) };
+        let zf = 0.508f32;
+        let zb = 0.492f32;
+        let u0 = 0.0f32;
+        let v0 = 0.0f32;
+        let u1 = 41.5 / 64.0;
+        let v1 = 41.5 / 64.0;
+        self.push_uv_quad(
+            &mut quads,
+            base_layer,
+            [[x0, y0, zf], [x1, y0, zf], [x1, y1, zf], [x0, y1, zf]],
+            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            tint,
+        );
+        self.push_uv_quad(
+            &mut quads,
+            base_layer,
+            [[x1, y0, zb], [x0, y0, zb], [x0, y1, zb], [x1, y1, zb]],
+            [[u1, v1], [u0, v1], [u0, v0], [u1, v0]],
+            tint,
+        );
+        // Wooden pole (standing banners only), sampling the pole strip in banner_base.
+        if !wall {
+            push_tex_cube_quads(&mut quads, self, base_layer, 7.4, 0.0, 7.4, 8.6, 34.0, 8.6, 44.0, 0.0);
+        }
+        let y_deg = if wall {
+            match props.iter().find(|(k, _)| *k == "facing").map(|(_, v)| *v) {
+                Some("east") => 90.0,
+                Some("south") => 0.0,
+                Some("west") => 270.0,
+                _ => 180.0,
+            }
+        } else {
+            let rot = props
+                .iter()
+                .find(|(k, _)| *k == "rotation")
+                .and_then(|(_, v)| v.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            -rot * 22.5
+        };
+        rotate_quads_y_deg(&mut quads, y_deg);
+        Some(quads)
+    }
+
+    fn skull_quads(&self, block_name: &str, props: &[(&str, &str)]) -> Option<Vec<BakedQuad>> {
+        let (base, wall) = if let Some(b) = block_name.strip_suffix("_wall_skull") {
+            (b, true)
+        } else if let Some(b) = block_name.strip_suffix("_wall_head") {
+            (b, true)
+        } else if let Some(b) = block_name.strip_suffix("_skull") {
+            (b, false)
+        } else if let Some(b) = block_name.strip_suffix("_head") {
+            (b, false)
+        } else {
+            return None;
+        };
+        let tex = match base {
+            "skeleton" => "entity/skeleton/skeleton",
+            "wither_skeleton" => "entity/skeleton/wither_skeleton",
+            "zombie" => "entity/zombie/zombie",
+            "player" => "entity/player/wide/steve",
+            "creeper" => "entity/creeper/creeper",
+            "dragon" => "entity/enderdragon/dragon",
+            "piglin" => "entity/piglin/piglin",
+            _ => return None,
+        };
+        let layer = *self.layer_map.get(tex)?;
+        let mut quads = Vec::new();
+        let y0 = if wall { 4.0 } else { 0.0 };
+        push_tex_cube_quads_wh(
+            &mut quads,
+            self,
+            layer,
+            [4.0, y0, 4.0],
+            [12.0, y0 + 8.0, 12.0],
+            0.0,
+            0.0,
+            64.0,
+            64.0,
+        );
+        let y_deg = if wall {
+            match props.iter().find(|(k, _)| *k == "facing").map(|(_, v)| *v) {
+                Some("east") => 270.0,
+                Some("south") => 180.0,
+                Some("west") => 90.0,
+                _ => 0.0,
+            }
+        } else {
+            let rot = props
+                .iter()
+                .find(|(k, _)| *k == "rotation")
+                .and_then(|(_, v)| v.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            180.0 - rot * 22.5
+        };
+        rotate_quads_y_deg(&mut quads, y_deg);
+        Some(quads)
+    }
+
     /// Synthesizes vanilla SignBlockEntityRenderer geometry for 1.21.1 sign blocks (standing,
     /// wall, ceiling-hanging, wall-hanging) using the wood's entity sign texture sheet.
     fn sign_quads(&self, block_name: &str, props: &[(&str, &str)]) -> Option<Vec<BakedQuad>> {
@@ -939,6 +1332,18 @@ impl Assets {
     }
 
     pub fn item_icon(&self, registry: &Registry, item_name: &str) -> Option<(u32, u32, Vec<u8>)> {
+        self.item_icon_variant(registry, item_name, None, false)
+    }
+
+    /// Builds the 32x32 HUD/hand icon for an item. `layer0_tint` recolours the first model layer
+    /// (potion liquid, dyed leather armour); `glint` adds an enchantment sheen.
+    pub fn item_icon_variant(
+        &self,
+        registry: &Registry,
+        item_name: &str,
+        layer0_tint: Option<[u8; 3]>,
+        glint: bool,
+    ) -> Option<(u32, u32, Vec<u8>)> {
         if item_name == "air" || item_name.is_empty() {
             return None;
         }
@@ -960,8 +1365,79 @@ impl Assets {
                 if let (Some(up), Some(south), Some(east)) = (up, south, east) {
                     // Only use the iso path if none of the three faces is a missing texture.
                     if up.layer != self.missing_layer && south.layer != self.missing_layer && east.layer != self.missing_layer {
-                        return Some(self.iso_cube_icon(up, south, east));
+                        let (w, h, mut rgba) = self.iso_cube_icon(up, south, east);
+                        if glint {
+                            apply_icon_glint(&mut rgba, w, h);
+                        }
+                        return Some((w, h, rgba));
                     }
+                }
+            }
+        }
+        // Layered generated models (e.g. potions: layer0 liquid + layer1 bottle, tipped arrows,
+        // leather armour with trims): merge the full parent texture map and composite every layer.
+        if let Some(mut map) = self.item_model_textures(item_name) {
+            let mut layers: Vec<String> = Vec::new();
+            for key in ["layer0", "layer1", "layer2", "layer3", "layer4"] {
+                if let Some(v) = map.get(key).cloned() {
+                    let mut t = v;
+                    for _ in 0..8 {
+                        if let Some(rest) = t.strip_prefix('#') {
+                            match map.get(rest) {
+                                Some(n) => t = n.clone(),
+                                None => break,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if !t.starts_with('#') {
+                        layers.push(t.strip_prefix("minecraft:").unwrap_or(&t).to_string());
+                    }
+                }
+            }
+            if !layers.is_empty() {
+                let mut out: Option<Vec<u8>> = None;
+                for (li, cand) in layers.iter().enumerate() {
+                    let path = format!("assets/minecraft/textures/{cand}.png");
+                    let Some(bytes) = self.read_jar_file(&path) else { continue };
+                    let Ok((w, h, rgba)) = parse_png_rgba(&bytes) else { continue };
+                    let frame_h = if h > w && h % w == 0 { w } else { h };
+                    let mut layer = resize_nearest(&rgba, w, frame_h, 32, 32);
+                    if li == 0 {
+                        if let Some(tint) = layer0_tint {
+                            for px in layer.chunks_exact_mut(4) {
+                                for c in 0..3 {
+                                    px[c] = ((px[c] as u32 * tint[c] as u32) / 255) as u8;
+                                }
+                            }
+                        }
+                    }
+                    match out.as_mut() {
+                        Some(dst) => {
+                            for i in 0..dst.len() / 4 {
+                                let sa = layer[i * 4 + 3] as u32;
+                                if sa == 0 {
+                                    continue;
+                                }
+                                let da = dst[i * 4 + 3] as u32;
+                                let out_a = sa + da * (255 - sa) / 255;
+                                for c in 0..3 {
+                                    let sc = layer[i * 4 + c] as u32 * sa;
+                                    let dc = dst[i * 4 + c] as u32 * da * (255 - sa) / 255;
+                                    dst[i * 4 + c] = if out_a > 0 { ((sc + dc) / out_a).min(255) as u8 } else { 0 };
+                                }
+                                dst[i * 4 + 3] = out_a.min(255) as u8;
+                            }
+                        }
+                        None => out = Some(layer),
+                    }
+                }
+                if let Some(mut rgba) = out {
+                    if glint {
+                        apply_icon_glint(&mut rgba, 32, 32);
+                    }
+                    return Some((32, 32, rgba));
                 }
             }
         }
@@ -991,9 +1467,6 @@ impl Assets {
             }
         }
         candidates.push(format!("item/{item_name}"));
-        if let Some(id) = registry.item_index.get(item_name) {
-            let _ = id;
-        }
         candidates.push(format!("block/{item_name}"));
         // Block items: if the blockstate's default model has a single obvious texture, try it.
         if let Some(def_state) = registry.default_state(item_name) {
@@ -1023,12 +1496,62 @@ impl Assets {
             if let Some(bytes) = self.read_jar_file(&path) {
                 if let Ok((w, h, rgba)) = parse_png_rgba(&bytes) {
                     let frame_h = if h > w && h % w == 0 { w } else { h };
-                    let scaled = resize_nearest(&rgba, w, frame_h, 32, 32);
+                    let mut scaled = resize_nearest(&rgba, w, frame_h, 32, 32);
+                    if let Some(tint) = layer0_tint {
+                        for px in scaled.chunks_exact_mut(4) {
+                            for c in 0..3 {
+                                px[c] = ((px[c] as u32 * tint[c] as u32) / 255) as u8;
+                            }
+                        }
+                    }
+                    if glint {
+                        apply_icon_glint(&mut scaled, 32, 32);
+                    }
                     return Some((32, 32, scaled));
                 }
             }
         }
         None
+    }
+
+    /// Merges the `textures` maps of an item model and its parent chain.
+    fn item_model_textures(&self, item_name: &str) -> Option<HashMap<String, String>> {
+        let mut chain: Vec<Value> = Vec::new();
+        let mut cur = format!("assets/minecraft/models/item/{item_name}.json");
+        for _ in 0..8 {
+            let data = self.read_jar_file(&cur)?;
+            let v: Value = serde_json::from_slice(&data).ok()?;
+            let parent = v.get("parent").and_then(|p| p.as_str()).map(|s| s.to_string());
+            chain.push(v);
+            match parent {
+                Some(p) => {
+                    let p = p.strip_prefix("minecraft:").unwrap_or(&p);
+                    if p.starts_with("builtin/") {
+                        break;
+                    }
+                    if !p.starts_with("item/") && !p.starts_with("block/") {
+                        break;
+                    }
+                    cur = format!("assets/minecraft/models/{p}.json");
+                }
+                None => break,
+            }
+        }
+        let mut map: HashMap<String, String> = HashMap::new();
+        for v in chain.iter().rev() {
+            if let Some(tex) = v.get("textures").and_then(|t| t.as_object()) {
+                for (k, val) in tex {
+                    if let Some(s) = val.as_str() {
+                        map.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+        if map.is_empty() {
+            None
+        } else {
+            Some(map)
+        }
     }
 
     pub fn item_display_name(&self, registry: &Registry, item_name: &str) -> String {
@@ -1517,6 +2040,25 @@ fn snap_dir(v: [f32; 3]) -> Option<u8> {
         Some(best as u8)
     } else {
         None
+    }
+}
+
+/// Rotates already-built block-space quads around the block center (Y axis only).
+fn rotate_quads_y_deg(quads: &mut [BakedQuad], y_deg: f32) {
+    if y_deg == 0.0 {
+        return;
+    }
+    let ry = y_deg.to_radians();
+    let (sy, cy) = ry.sin_cos();
+    for q in quads.iter_mut() {
+        for p in q.pos.iter_mut() {
+            let px = p[0] - 0.5;
+            let pz = p[2] - 0.5;
+            let nx = px * cy + pz * sy;
+            let nz = -px * sy + pz * cy;
+            p[0] = nx + 0.5;
+            p[2] = nz + 0.5;
+        }
     }
 }
 

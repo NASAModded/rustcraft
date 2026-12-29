@@ -244,8 +244,6 @@ pub fn projectile_item(entity: &str) -> Option<&'static str> {
         "minecraft:firework_rocket" => "firework_rocket",
         "minecraft:fireball" | "minecraft:small_fireball" | "minecraft:dragon_fireball" => "fire_charge",
         "minecraft:wind_charge" => "wind_charge",
-        "minecraft:llama_spit" => "slime_ball",
-        "minecraft:fishing_bobber" => "fishing_rod",
         "minecraft:experience_orb" => "experience_bottle",
         _ => return None,
     })
@@ -470,6 +468,120 @@ pub fn append_item_billboard(
     target.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
+/// Appends an upright camera-facing quad sampling a block-atlas layer (entity textures such as
+/// shulker bullets, llama spit and evoker fangs).
+#[allow(clippy::too_many_arguments)]
+pub fn append_atlas_billboard(
+    layer: u32,
+    center: [f32; 3],
+    half: f32,
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    sky: u8,
+    block_l: u8,
+    out: &mut HandBlockMesh,
+) {
+    let data = (layer & 0xFFFF) | (1u32 << 16) | ((sky.min(15) as u32) << 24) | ((block_l.min(15) as u32) << 28);
+    let target = &mut out.cutout;
+    let base = target.vertices.len() as u32;
+    let corners = [
+        (-1.0f32, -1.0f32, 0.0f32, 1.0f32),
+        (1.0, -1.0, 1.0, 1.0),
+        (1.0, 1.0, 1.0, 0.0),
+        (-1.0, 1.0, 0.0, 0.0),
+    ];
+    for (sx, sy, u, v) in corners {
+        let p = [
+            center[0] + (cam_right[0] * sx + cam_up[0] * sy) * half,
+            center[1] + (cam_right[1] * sx + cam_up[1] * sy) * half,
+            center[2] + (cam_right[2] * sx + cam_up[2] * sy) * half,
+        ];
+        target.vertices.push(Vertex { pos: p, uv: [u, v], data, color: [255, 255, 255, 255] });
+    }
+    target.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// One item frame (or glow item frame) to draw in world space.
+pub struct ItemFrameDraw {
+    pub center: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub normal: [f32; 3],
+    pub back_layer: u32,
+    pub wood_layer: u32,
+    pub item_uv: Option<[f32; 4]>,
+    pub rotation: u8,
+    pub sky: u8,
+    pub block_l: u8,
+}
+
+/// Builds oriented item-frame geometry (back plate, wooden border and the held item sprite).
+pub fn append_item_frames(draws: &[ItemFrameDraw], out: &mut HandBlockMesh) {
+    for d in draws {
+        let base_data = (1u32 << 16) | ((d.sky.min(15) as u32) << 24) | ((d.block_l.min(15) as u32) << 28);
+        let target = &mut out.cutout;
+        let world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+            [
+                d.center[0] + d.right[0] * lx + d.up[0] * ly + d.normal[0] * lz,
+                d.center[1] + d.right[1] * lx + d.up[1] * ly + d.normal[1] * lz,
+                d.center[2] + d.right[2] * lx + d.up[2] * ly + d.normal[2] * lz,
+            ]
+        };
+        let mut quad = |pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], data: u32, shade: u8| {
+            let base = target.vertices.len() as u32;
+            for i in 0..4 {
+                target.vertices.push(Vertex { pos: world(pts[i][0], pts[i][1], pts[i][2]), uv: uvs[i], data, color: [shade, shade, shade, 255] });
+            }
+            target.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        // Back plate (samples the 16x16 item-frame texture, or glow variant).
+        let back_data = (d.back_layer & 0xFFFF) | base_data;
+        let (h, z) = (0.375f32, -0.012f32);
+        quad(
+            [[-h, -h, z], [h, -h, z], [h, h, z], [-h, h, z]],
+            [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+            back_data,
+            255,
+        );
+        // Wooden border bars on the front face.
+        let wood_data = (d.wood_layer & 0xFFFF) | base_data;
+        let outer = 0.375f32;
+        let inner = 0.305f32;
+        let zf = 0.024f32;
+        let mut bar = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            let (u0, v0, u1, v1) = (0.0f32, 0.0f32, (x1 - x0) * 3.0, (y1 - y0) * 3.0);
+            quad(
+                [[x0, y0, zf], [x1, y0, zf], [x1, y1, zf], [x0, y1, zf]],
+                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                wood_data,
+                255,
+            );
+        };
+        bar(-outer, inner, outer, outer);
+        bar(-outer, -outer, outer, -inner);
+        bar(-outer, -inner, -inner, inner);
+        bar(inner, -inner, outer, inner);
+        if let Some([u0, v0, u1, v1]) = d.item_uv {
+            let hi = 0.29f32;
+            let zi = 0.033f32;
+            let ang = -(d.rotation as f32) * std::f32::consts::FRAC_PI_4;
+            let (s, c) = ang.sin_cos();
+            let rot = |x: f32, y: f32| [x * c - y * s, x * s + y * c];
+            let p0 = rot(-hi, -hi);
+            let p1 = rot(hi, -hi);
+            let p2 = rot(hi, hi);
+            let p3 = rot(-hi, hi);
+            let item_data = (1u32 << 16) | FLAG_ITEM_ATLAS | ((d.sky.min(15) as u32) << 24) | ((d.block_l.min(15) as u32) << 28);
+            quad(
+                [[p0[0], p0[1], zi], [p1[0], p1[1], zi], [p2[0], p2[1], zi], [p3[0], p3[1], zi]],
+                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                item_data,
+                255,
+            );
+        }
+    }
+}
+
 /// A held item on an entity, positioned in world space.
 pub struct HeldItemDraw {
     pub pos: [f32; 3],
@@ -523,24 +635,58 @@ pub fn build_dropped_items(assets: &Assets, registry: &Registry, draws: &[Droppe
                 continue;
             }
         }
-        // Non-block item: upright sprite quad spinning around Y (cutout pipeline is double-sided).
+        // Non-block item: thin 3D extruded plate spinning around Y (like vanilla's generated
+        // item geometry) instead of a flat sprite quad.
         let Some([u0, v0, u1, v1]) = d.sprite_uv else { continue };
         const HALF: f32 = 0.19;
-        let local = [[-HALF, -HALF, 0.0], [HALF, -HALF, 0.0], [HALF, HALF, 0.0], [-HALF, HALF, 0.0]];
-        let uvs = [(u0, v1), (u1, v1), (u1, v0), (u0, v0)];
+        let t = HALF / 8.0;
+        let eu = (u1 - u0) * 0.06;
+        let ev = (v1 - v0) * 0.06;
         let data = (1u32 << 16) | FLAG_ITEM_ATLAS | ((d.sky.min(15) as u32) << 24) | ((d.block.min(15) as u32) << 28);
         let target = &mut out.cutout;
-        let base = target.vertices.len() as u32;
-        for i in 0..4 {
-            let p = rot_y(local[i], d.spin);
-            target.vertices.push(Vertex {
-                pos: [d.center[0] + p[0], d.center[1] + p[1], d.center[2] + p[2]],
-                uv: [uvs[i].0, uvs[i].1],
-                data,
-                color: [255, 255, 255, 255],
-            });
-        }
-        target.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        let mut push_quad = |pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], shade: u8| {
+            let base = target.vertices.len() as u32;
+            for i in 0..4 {
+                let p = rot_y(pts[i], d.spin);
+                target.vertices.push(Vertex {
+                    pos: [d.center[0] + p[0], d.center[1] + p[1], d.center[2] + p[2]],
+                    uv: uvs[i],
+                    data,
+                    color: [shade, shade, shade, 255],
+                });
+            }
+            target.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        push_quad(
+            [[-HALF, -HALF, t], [HALF, -HALF, t], [HALF, HALF, t], [-HALF, HALF, t]],
+            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            255,
+        );
+        push_quad(
+            [[HALF, -HALF, -t], [-HALF, -HALF, -t], [-HALF, HALF, -t], [HALF, HALF, -t]],
+            [[u1, v1], [u0, v1], [u0, v0], [u1, v0]],
+            235,
+        );
+        push_quad(
+            [[-HALF, -HALF, t], [HALF, -HALF, t], [HALF, -HALF, -t], [-HALF, -HALF, -t]],
+            [[u0, v1], [u1, v1], [u1, v1 - ev], [u0, v1 - ev]],
+            205,
+        );
+        push_quad(
+            [[-HALF, HALF, -t], [HALF, HALF, -t], [HALF, HALF, t], [-HALF, HALF, t]],
+            [[u0, v0 + ev], [u1, v0 + ev], [u1, v0], [u0, v0]],
+            225,
+        );
+        push_quad(
+            [[-HALF, -HALF, -t], [-HALF, -HALF, t], [-HALF, HALF, t], [-HALF, HALF, -t]],
+            [[u0 + eu, v1], [u0, v1], [u0, v0], [u0 + eu, v0]],
+            195,
+        );
+        push_quad(
+            [[HALF, -HALF, t], [HALF, -HALF, -t], [HALF, HALF, -t], [HALF, HALF, t]],
+            [[u1, v1], [u1 - eu, v1], [u1 - eu, v0], [u1, v0]],
+            185,
+        );
     }
     if out.opaque.indices.is_empty() && out.cutout.indices.is_empty() {
         None

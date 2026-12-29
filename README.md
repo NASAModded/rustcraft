@@ -394,7 +394,9 @@ inside the client rather than being bolted on after the fact.
   chests, note blocks, pickups and everything else the server announces.
 - If the sound files cannot be fetched (offline, or all sources are unreachable), RustCraft falls back to a small
   procedural synthesizer for common events (block break/place/step, clicks, hurt, pickups/level-up, explosions, water,
-  eating...) so the game is never silent. Music discs/background music are not implemented.
+  eating...) so the game is never silent. Jukebox records (`LEVEL_EVENT` 1010/1011) play their vanilla `music_disc.*`
+  tracks, background music rotates dimension-appropriate `music.*` events (paused while a record plays, with a
+  separate **Music & discs** slider), and `stop_sound` packets stop matching events.
 
 ### The built-in optimizer
 RustCraft's optimizer is not a wrapper around another launcher — every feature is part of its own engine:
@@ -596,6 +598,7 @@ src/
     slot.rs            1.21.1 ItemStack + data-component patch parser (inventory sync)
   world/
     registry.rs        embedded official block-state/item registry (26,684 states, 1,333 items, 1,060 blocks)
+  shapes.rs          per-state collision-shape table (full blocks, slabs, stairs, fences, walls, doors, panes, ...)
     assets.rs          client-jar resource loader, texture atlas, blockstate/model baker, chest + sign geometry, iso icons
     chunk.rs           chunk storage + paletted-container decoder + light + section block updates + sign block entities
     signs.rs           sign block-entity NBT (front/back messages, dye colour, glowing, waxed) + dye colour tables
@@ -677,11 +680,19 @@ instruments/jukebox data, **special container UIs** (crafter, anvil, enchanting,
 cartography, smithing, stonecutter, loom, villager trading, beacon, lectern, horse inventory, crafting table),
 **sign editing and in-world sign text rendering**, and **book reading/editing/signing** (including lecterns).
 
-1. **Vanilla parity (1.21.1):** item frames/paintings/display entities and special projectiles (fangs, shulker
-   bullets, llama spit); more block-entity models (banners, bells, heads, placed shulker boxes), block-placement
-   prediction, chat signing / profile keys for strict online servers, more movement details (slabs/stairs collisions,
-   cobwebs, elytra, vehicle steering), item component rendering (enchantment glint, trims, dyed leather),
-   block-predicate/tool components, music.
+Also done in 0.7.0: **per-state collision shapes** (slabs, stairs, fences, walls, fence gates, doors, trapdoors,
+panes, beds, chests, hoppers, cauldrons, snow layers, carpets and more) with 0.6-block step-up, sneaking edge
+protection and cobweb slowdown; **client-side block placement prediction**; **3D extruded generated item models**
+with enchantment glint sheen, dyed-leather tinting and potion/tipped-arrow liquid colours; **synthetic block-entity
+models** for coloured shulker boxes, beds, banners (base colour + pole), mob/player heads and skulls (default Steve
+for player heads), decorated pots and bell bodies; **item frames** and entity-texture billboards for shulker bullets,
+llama spit, evoker fangs and fishing bobbers; **jukebox music discs, background music with a Music & discs volume
+slider, and stop-sound packet handling**; and a **client resource pack manager** (`Settings -> Graphics & HUD ->
+Resource Packs`, folder/zip packs, server packs on top) including pack `sounds.json` event and OGG file overrides.
+
+1. **Remaining vanilla parity (1.21.1):** paintings, display entities and map art; chat signing / profile keys
+   for strict online servers; elytra and vehicle steering; armor trim rendering and block-predicate/tool
+   components; the remaining mob/animation edge cases below.
 2. **Version layer:** runtime version profiles generated from each version's data-generator reports, with 1.21.x
    first (1.21 → 1.21.1 is mostly identical) and older/newer releases after. Singleplayer would download the matching
    server jar per version from the same profile.
@@ -707,40 +718,52 @@ cartography, smithing, stonecutter, loom, villager trading, beacon, lectern, hor
     and boat paddles react to server state.
   - Exact horizontal arm poses depend on equipment metadata, but held item sprites are still placed at a computed
     hand position rather than parented to the animated arm.
-  - Item frames, paintings, experience-bottle/eye-of-ender details, map art and display entities (block/item/text
-    display), and `evoker_fangs` / `shulker_bullet` / `llama_spit` special models are not drawn (projectiles use
-    item sprites).
-  - Held items are flat billboards at the hand rather than full 3D item models; armor trims, dyed-leather tints and
-    enchantment glint are not applied to armor/items, and tipped-arrow colours are not shown.
-- **Resource packs:** packs are layered over the client jar for blockstates, block models, block/entity/item textures
-  (block atlas, item icons, mob/skin textures), language strings and armor layers; non-vanilla pack features (custom
-  fonts, shaders, custom GUI layouts, `.mcmeta` animation interpolation, sound-file overrides, pack-provided audio) are
-  not supported, and audio events still come from the vanilla index. Packs in `resourcepacks/` are cached by SHA-1.
+  - Item frames are tracked and drawn with their held item sprite (including tint/glint); shulker bullets, llama
+    spit, evoker fangs and fishing bobbers use their entity textures. Still not drawn: paintings, display entities
+    (block/item/text display), map art, and experience-bottle/eye-of-ender details.
+  - Generated/handheld items are extruded 3D plates with a thin edge, and the dynamic item atlas honours enchantment
+    glint, dyed-leather tints and potion/tipped-arrow liquid colours; block items on mobs/players are 3D block cubes.
+    Armor trims are still not rendered on armor layers or item icons, and held items on other entities are still
+    camera-facing billboard sprites rather than being attached to animated hands.
+- **Resource packs:** server and client packs are layered over the client jar for blockstates, block models,
+  block/entity/item textures (block atlas, item icons, mob/skin textures), language strings, armor layers and audio
+  (`sounds.json` events and OGG file overrides). Client packs live in `<data dir>/resourcepacks/` (`.zip` or folder)
+  and are toggled in `Settings -> Graphics & HUD -> Resource Packs`; server packs always layer on top. Non-vanilla
+  pack features such as custom fonts, shaders, custom GUI layouts and `.mcmeta` animation interpolation are not
+  supported, and pack icons/descriptions are not parsed (the pack file/folder name is shown).
 - **Chat signing:** messages and commands are sent without Mojang profile signatures. Offline servers and command usage
   work; servers that strictly enforce signed chat for public messages may reject them. Messages from other players are parsed
   for the preview text only.
 - **Inventory items:** every 1.21.1 data-component patch payload is now skipped/decoded for inventory sync — including
   armor trims, banner patterns, goat-horn instruments, jukebox playables, dyed colour, enchanted books, potions
   (`potion_contents`), written/writable books, shulker/bundle contents, custom `tool` rules, `can_place_on`/`can_break`
-  block predicates and more; the custom-name, book and banner-layer components are decoded for the UI. Item *rendering*
-  does not yet show trims, glint, dyed leather or potion colours.
-- **Audio:** sound effects are real vanilla OGG Vorbis clips, downloaded on demand from the official asset CDN with a
-  verified community-mirror fallback (the official object host currently returns 404 for many objects) and cached
-  under `audio/objects` in the data folder. Music discs/background music are not played.
+  block predicates and more; the custom-name, book, banner-layer, dye, enchantment, potion and trim components are
+  decoded for rendering. Item *rendering* now applies enchantment glint, dyed-leather tints, potion/tipped-arrow
+  colours and extruded held-item geometry; armor trims and block-predicate/tool rule effects are still not shown.
+- **Audio:** sound effects, music discs and background music are real vanilla OGG Vorbis clips, downloaded on demand
+  from the official asset CDN with a verified community-mirror fallback (the official object host currently returns 404
+  for many objects) and cached under `audio/objects` in the data folder. Music tracks are decoded fully in memory (up
+  to a 10-minute safety cap) so long songs can use tens of MB of RAM while playing.
 - **Microsoft sign-in:** device-code issuance and the UI were verified against Microsoft's live endpoint; the final token
   exchange requires an account that owns Minecraft and could not be completed in the sandbox. The OAuth refresh token is
   now stored in `account.json` and used to renew expired sessions silently at startup (the refresh call itself is also
   unverified without a real account; if it fails, sign in again).
-- **Movement** is a compact custom implementation (walk/sprint/sneak/swim/fly/jump/ladder/collision against full solid
-  blocks). Sprinting replicates the vanilla client state machine, speed, FOV boost, dust particles and server sync;
-  non-full shapes (slabs, stairs, fences) are visual-only for collision; cobwebs, elytra and vehicle steering are not
-  reproduced.
-- **Block entities:** chests (single/trapped/ender), lecterns and signs (standing, wall, ceiling-hanging and wall
-  hanging, with in-world text) have proper models; other block entities that are drawn by entity renderers in vanilla
-  (for example banners, bells, heads, shulker boxes placed as blocks, decorated pots) may render as cubes or their
-  base block. Sign text renders the vanilla `ascii.png` font (no unicode/HD font glyphs); lines wider than the sign's
-  90 px text area are condensed horizontally instead of wrapping like vanilla, and the editor does not expose the
-  dye/glow-ink changes (those are applied by the server when you use dye/glow ink on a sign).
+- **Movement** is a compact custom implementation (walk/sprint/sneak/swim/fly/jump/ladder) using a per-state
+  collision-shape table built at load: full blocks plus slabs, stairs, fences, walls, fence gates, doors, trapdoors,
+  panes, beds, chests, hoppers, cauldrons, snow layers, carpets and other common non-full blocks collide accurately,
+  with 0.6-block step-up, sneak edge protection and cobweb slowdown. Sprinting replicates the vanilla client state
+  machine, speed, FOV boost, dust particles and server sync. Block placement is predicted client-side (the server
+  block update confirms/adjusts it and a short TTL reverts rejected ghost blocks). Still not reproduced: elytra
+  flight, boat paddling / horse steering, and exact collision shapes for some exotic blocks (e.g. some redstone
+  components, dripstone nuances and complex modded/rare shapes fall back to simple approximations).
+- **Block entities:** chests (single/trapped/ender), lecterns, signs (standing, wall, ceiling-hanging and wall
+  hanging, with in-world text), coloured shulker boxes, beds, bells (frame + body), base-coloured banners, mob/player
+  heads and skulls (default Steve for player heads) and decorated pots (base + side texture) have dedicated models.
+  Placed banner patterns, dyed pot sherd patterns, custom player-head skins/profile textures, placed-sherd pot
+  patterns and banner glow effects are not rendered yet. Sign text renders the vanilla `ascii.png` font (no
+  unicode/HD font glyphs); lines wider than the sign's 90 px text area are condensed horizontally instead of wrapping
+  like vanilla, and the editor does not expose the dye/glow-ink changes (those are applied by the server when you use
+  dye/glow ink on a sign).
 - **Rendering options & approximations:** Fast clouds reproduce vanilla's 12×12×4-block cell layer from
   `clouds.png` by stepping the occupancy grid in the sky shader (a DDA through the 4-block slab) instead of uploading
   vanilla's box mesh; they ignore terrain/mob shadows. Realistic Clouds (off by default) ray-march an 80-block cumulus
@@ -769,13 +792,13 @@ cartography, smithing, stonecutter, loom, villager trading, beacon, lectern, hor
   block shapes rather than exact voxel shapes (slabs, stairs and fences act as full cubes for items).
 - **Hand, held items & camera:** the first-person hand and held items use the vanilla `HeldItemRenderer` transforms
   (arm model/sleeve, block and generated/handheld/rod display transforms, equip dip, swing, view bobbing, fixed 70°
-  hand projection). Caveats: non-block held items are flat sprite quads from the dynamic item atlas rather than
-  vanilla's extruded 3D item meshes; special first-person item states and models (eating/drinking, shield blocking,
-  bow/crossbow drawing, spyglass, filled maps, riptide, brush, special shield/trident models) are drawn with the
-  generic item transform; the first-person hand always uses the default Steve arm texture (custom account skins are
-  not applied anywhere yet); third-person held items still use computed hand anchors rather than being parented to
-  the animated arm. Third-person camera and your own armored body are shown; capes and elytra are not rendered.
-  Block placement is not predicted client-side (the block appears when the server confirms it).
+  hand projection). Caveats: generated/handheld items are extruded 3D plates sampling the dynamic item atlas (which
+  now honours glint/tints) rather than vanilla's exact per-item extruded models; special first-person item states and
+  models (eating/drinking, shield blocking, bow/crossbow drawing, spyglass, filled maps, riptide, brush, special
+  shield/trident models) are drawn with the generic item transform; the first-person hand always uses the default
+  Steve arm texture (custom account skins are not applied anywhere yet); third-person held items still use computed
+  hand anchors rather than being parented to the animated arm. Third-person camera and your own armored body are
+  shown; capes and elytra are not rendered.
 - **Singleplayer:** the Windows installer bundles a Java 21 runtime (extracted when no Java 21 is found on `PATH`); a
   portable exe needs Java 21 installed (or `RUSTCRAFT_JAVA`) for singleplayer. The official 1.21.1 server jar (~50 MB)
   downloads once on first play plus the usual chunk-generation time on the first start of a world, and runs on localhost

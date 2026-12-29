@@ -44,6 +44,8 @@ pub struct Registry {
     pub air: u16,
     pub water_state: u32,
     pub lava_state: u32,
+    /// Per-state collision boxes (built once at load).
+    pub collisions: crate::world::shapes::CollisionTable,
 }
 
 impl Registry {
@@ -78,7 +80,7 @@ impl Registry {
         let air = *block_index.get("air").unwrap_or(&0);
         let water_state = *default_states.get("water").unwrap_or(&0);
         let lava_state = *default_states.get("lava").unwrap_or(&0);
-        Ok(Self {
+        let mut reg = Self {
             items: raw.items.clone(),
             raw,
             state_block,
@@ -89,7 +91,10 @@ impl Registry {
             air,
             water_state,
             lava_state,
-        })
+            collisions: crate::world::shapes::CollisionTable::empty(),
+        };
+        reg.collisions = crate::world::shapes::CollisionTable::build(&reg);
+        Ok(reg)
     }
 
     pub fn block_count(&self) -> usize {

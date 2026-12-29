@@ -264,6 +264,8 @@ pub struct UiState {
     pub pointer_locked: bool,
     pub hud: Option<HudTextures>,
     pub item_icons: HashMap<String, Option<TextureHandle>>,
+    /// Resource packs discovered in `<data dir>/resourcepacks` for the Settings list.
+    pub resource_packs: Vec<String>,
     pub creative_loaded: bool,
     pub last_selected_slot: usize,
     pub slot_name_timer: f32,
@@ -341,6 +343,7 @@ impl UiState {
             pointer_locked: false,
             hud: Some(HudTextures::load(ctx, assets)),
             item_icons: HashMap::new(),
+            resource_packs: crate::game::list_resource_packs(data_dir),
             creative_loaded: false,
             last_selected_slot: 0,
             slot_name_timer: 0.0,
@@ -599,10 +602,45 @@ impl UiState {
     }
 
     pub fn get_icon(&mut self, ctx: &egui::Context, assets: &Assets, registry: &Registry, item: &str) -> Option<TextureHandle> {
+        self.get_icon_variant(ctx, assets, registry, item, None, false)
+    }
+
+    /// Icon for a concrete stack, honouring potion/dyed-leather tint and enchantment glint.
+    pub fn get_icon_for_stack(
+        &mut self,
+        ctx: &egui::Context,
+        assets: &Assets,
+        registry: &Registry,
+        item: &str,
+        extras: &crate::mc::slot::SlotExtras,
+    ) -> Option<TextureHandle> {
+        let key = extras.icon_cache_key(item);
+        if let Some(existing) = self.item_icons.get(&key) {
+            return existing.clone();
+        }
+        let loaded = assets
+            .item_icon_variant(registry, item, extras.layer0_tint_for(item), extras.glint())
+            .map(|(w, h, rgba)| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                ctx.load_texture(format!("item_{key}"), img, TextureOptions::NEAREST)
+            });
+        self.item_icons.insert(key, loaded.clone());
+        loaded
+    }
+
+    fn get_icon_variant(
+        &mut self,
+        ctx: &egui::Context,
+        assets: &Assets,
+        registry: &Registry,
+        item: &str,
+        tint: Option<[u8; 3]>,
+        glint: bool,
+    ) -> Option<TextureHandle> {
         if let Some(existing) = self.item_icons.get(item) {
             return existing.clone();
         }
-        let loaded = assets.item_icon(registry, item).map(|(w, h, rgba)| {
+        let loaded = assets.item_icon_variant(registry, item, tint, glint).map(|(w, h, rgba)| {
             let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
             ctx.load_texture(format!("item_{item}"), img, TextureOptions::NEAREST)
         });
@@ -612,7 +650,7 @@ impl UiState {
 
     pub fn ensure_all_hotbar_icons(&mut self, ctx: &egui::Context, assets: &Assets, registry: &Registry, game: &Game) {
         for s in game.hotbar.iter().flatten() {
-            let _ = self.get_icon(ctx, assets, registry, &s.item);
+            let _ = self.get_icon_for_stack(ctx, assets, registry, &s.item, &s.extras);
         }
     }
 
@@ -2118,7 +2156,11 @@ fn draw_bottom_hud(ctx: &egui::Context, ui: &mut UiState, game: &mut Game) {
     let bar_rect = Rect::from_min_size(Pos2::new(screen.center().x - hotbar_w * 0.5, screen.bottom() - hotbar_h - 10.0 * s), Vec2::new(hotbar_w, hotbar_h));
     // Resolve item icon handles before borrowing the HUD texture set.
     let slot_icons: Vec<Option<TextureHandle>> = (0..9)
-        .map(|i| game.hotbar[i].as_ref().and_then(|stack| ui.get_icon(ctx, &game.assets, &game.registry, &stack.item)))
+        .map(|i| {
+            game.hotbar[i].as_ref().and_then(|stack| {
+                ui.get_icon_for_stack(ctx, &game.assets, &game.registry, &stack.item, &stack.extras)
+            })
+        })
         .collect();
     let hud = ui.hud.as_ref();
     // Hotbar background
@@ -2704,7 +2746,9 @@ fn paint_item_slot(
     clicks: &mut Vec<(i16, i8, i32)>,
     hovered_now: &mut Option<(usize, Pos2)>,
 ) {
-    let item = game.inventory.slots.get(slot_index).and_then(|s| s.item);
+    let slot_data = game.inventory.slots.get(slot_index);
+    let item = slot_data.and_then(|s| s.item);
+    let extras = slot_data.map(|s| s.extras.clone()).unwrap_or_default();
     let resp = ui.interact(rect, ui.id().with(("invslot", game.inventory.window_id, slot_index)), if interactive { Sense::click() } else { Sense::hover() });
     let hovered = interactive && resp.hovered();
     let fill = if hovered { Color32::from_rgb(52, 49, 53) } else { Color32::from_rgb(24, 27, 36) };
@@ -2714,7 +2758,7 @@ fn paint_item_slot(
     if let Some(it) = item {
         let name = game.registry.item_name(it.item_id);
         if name != "air" && !name.is_empty() {
-            if let Some(tex) = state.get_icon(ctx, &game.assets, &game.registry, name) {
+            if let Some(tex) = state.get_icon_for_stack(ctx, &game.assets, &game.registry, name, &extras) {
                 let r = Rect::from_center_size(rect.center() + Vec2::new(0.0, -1.0), Vec2::splat(32.0));
                 ui.painter().image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             } else {
@@ -3226,7 +3270,7 @@ fn stat_row(ui: &mut egui::Ui, label: &str, value: &str) {
     });
 }
 
-fn draw_graphics_tab(outer: &mut egui::Ui, _state: &mut UiState, game: &mut Game, data_dir: &PathBuf) {
+fn draw_graphics_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Game, data_dir: &PathBuf) {
     let mut changed = false;
     outer.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(Vec2::new(400.0, 0.0), Layout::top_down(Align::LEFT), |ui| {
@@ -3274,12 +3318,53 @@ fn draw_graphics_tab(outer: &mut egui::Ui, _state: &mut UiState, game: &mut Game
                 ui.label(RichText::new("Sound effects").size(13.0).color(COL_MUTED));
                 changed |= ui.add(egui::Slider::new(&mut game.settings.sound_volume, 0.0..=1.0)).changed();
             });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Music & discs").size(13.0).color(COL_MUTED));
+                changed |= ui.add(egui::Slider::new(&mut game.settings.music_volume, 0.0..=1.0)).changed();
+            });
             let audio_note = if game.audio.as_ref().map(|a| a.available).unwrap_or(false) {
                 "Vanilla sound events are resolved through the client jar's sounds.json; OGG clips are fetched on demand from Mojang's asset CDN and decoded in-process."
             } else {
                 "No audio output device detected - sound effects are disabled."
             };
             ui.label(RichText::new(audio_note).size(11.5).color(COL_DIM));
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label(RichText::new("RESOURCE PACKS").size(11.0).strong().color(COL_DIM));
+            ui.horizontal(|ui| {
+                let packs_dir = data_dir.join("resourcepacks");
+                ui.label(RichText::new(format!("Folder: {}", packs_dir.display())).size(11.0).color(COL_MUTED).monospace());
+                if ui.small_button("Refresh").clicked() {
+                    state.resource_packs = crate::game::list_resource_packs(data_dir);
+                }
+            });
+            if state.resource_packs.is_empty() {
+                ui.label(
+                    RichText::new("No packs found. Drop a resource pack .zip or folder into the resourcepacks folder and press Refresh. Packs override models, textures, language, sounds.json events and OGG files.")
+                        .size(11.0)
+                        .color(COL_DIM),
+                );
+            } else {
+                let mut enabled = game.settings.client_resource_packs.clone();
+                let mut changed = false;
+                for name in state.resource_packs.clone() {
+                    let mut on = enabled.contains(&name);
+                    if ui.checkbox(&mut on, RichText::new(&name).size(12.0).color(COL_TEXT)).changed() {
+                        if on {
+                            if !enabled.contains(&name) {
+                                enabled.push(name.clone());
+                            }
+                        } else {
+                            enabled.retain(|n| n != &name);
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    game.apply_client_resource_packs(enabled);
+                }
+                ui.label(RichText::new("Server resource packs always layer on top of client packs.").size(11.0).color(COL_DIM));
+            }
             ui.add_space(6.0);
             ui.separator();
             ui.label(

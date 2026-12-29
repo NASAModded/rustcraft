@@ -33,10 +33,22 @@ struct PlayRequest {
     pitch: f32,
 }
 
-struct MixCmd {
-    samples: Arc<Vec<f32>>,
-    volume: f32,
-    pitch: f32,
+enum AudioCmd {
+    Play(PlayRequest),
+    /// Stops active sounds whose request tag (the played event name) matches.
+    Stop { tag: Option<String> },
+    /// Replaces the enabled resource pack overlays used for sounds.json and OGG overrides.
+    SetPacks(Vec<Vec<u8>>),
+}
+
+enum MixCmd {
+    Play {
+        samples: Arc<Vec<f32>>,
+        volume: f32,
+        pitch: f32,
+        tag: String,
+    },
+    Stop { tag: Option<String> },
 }
 
 struct ActiveSound {
@@ -47,6 +59,7 @@ struct ActiveSound {
     /// Source frames advanced per output frame (playback pitch).
     step: f32,
     volume: f32,
+    tag: String,
     done: bool,
 }
 
@@ -58,15 +71,38 @@ struct Mixer {
 impl Mixer {
     fn render(&mut self, out: &mut [f32], rx: &Receiver<MixCmd>) {
         while let Ok(cmd) = rx.try_recv() {
-            if self.active.len() < 24 && !cmd.samples.is_empty() {
-                self.active.push(ActiveSound {
-                    samples: cmd.samples,
-                    pos: 0,
-                    frac: 0.0,
-                    step: cmd.pitch.clamp(0.5, 2.0),
-                    volume: cmd.volume,
-                    done: false,
-                });
+            match cmd {
+                MixCmd::Play { samples, volume, pitch, tag } => {
+                    if self.active.len() < 24 && !samples.is_empty() {
+                        self.active.push(ActiveSound {
+                            samples,
+                            pos: 0,
+                            frac: 0.0,
+                            step: pitch.clamp(0.5, 2.0),
+                            volume,
+                            tag,
+                            done: false,
+                        });
+                    }
+                }
+                MixCmd::Stop { tag } => {
+                    let mut stopped_any = false;
+                    match tag {
+                        Some(t) => {
+                            let before = self.active.len();
+                            self.active.retain(|a| a.tag != t);
+                            stopped_any = self.active.len() != before;
+                        }
+                        None => {
+                            stopped_any = !self.active.is_empty();
+                            self.active.clear();
+                        }
+                    }
+                    // If a long track is decoded asynchronously and the Stop arrived first, the
+                    // loader sends Play after decoding; it will be skipped by the loader's own
+                    // cancellation check. Nothing else to do here.
+                    let _ = stopped_any;
+                }
             }
         }
         out.fill(0.0);
@@ -97,7 +133,7 @@ impl Mixer {
 }
 
 pub struct AudioEngine {
-    tx: Option<Sender<PlayRequest>>,
+    tx: Option<Sender<AudioCmd>>,
     pub master: f32,
     pub available: bool,
 }
@@ -106,7 +142,7 @@ impl AudioEngine {
     /// Starts the audio threads. Safe on headless machines: with no output device audio stays
     /// disabled and `play` becomes a no-op.
     pub fn new(data_dir: PathBuf) -> Self {
-        let (req_tx, req_rx) = channel::<PlayRequest>();
+        let (req_tx, req_rx) = channel::<AudioCmd>();
         let (mix_tx, mix_rx) = channel::<MixCmd>();
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         let (rate_tx, rate_rx) = channel::<u32>();
@@ -153,11 +189,42 @@ impl AudioEngine {
             return;
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(PlayRequest {
+            let _ = tx.send(AudioCmd::Play(PlayRequest {
                 event: event.to_string(),
                 volume: (volume * self.master).clamp(0.0, 4.0),
                 pitch,
-            });
+            }));
+        }
+    }
+
+    /// Stops sounds started with the given requested event name (e.g. a music disc or track).
+    pub fn stop_event(&self, event: &str) {
+        if !self.available {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(AudioCmd::Stop { tag: Some(event.to_string()) });
+        }
+    }
+
+    /// Stops every currently playing sound (used when leaving a world).
+    pub fn stop_all(&self) {
+        if !self.available {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(AudioCmd::Stop { tag: None });
+        }
+    }
+
+    /// Applies enabled resource packs (client packs first, then server packs on top) for
+    /// sounds.json event overrides and OGG sound file overrides.
+    pub fn set_pack_sources(&self, packs: Vec<Vec<u8>>) {
+        if !self.available {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(AudioCmd::SetPacks(packs));
         }
     }
 }
@@ -215,6 +282,48 @@ fn start_output_stream(mixer: Arc<Mutex<Mixer>>, rx: Receiver<MixCmd>) -> Option
     stream.play().ok()?;
     std::mem::forget(stream);
     Some(rate)
+}
+
+/// Reads an entry from an in-memory resource pack zip.
+fn pack_entry_bytes(pack: &Arc<Vec<u8>>, path: &str) -> Option<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(pack.as_slice())).ok()?;
+    let mut f = zip.by_name(path).ok()?;
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut out).ok()?;
+    Some(out)
+}
+
+/// Merges `assets/minecraft/sounds.json` from every pack over the vanilla event table.
+fn merge_pack_events(base: &HashMap<String, SoundEventDef>, packs: &[Arc<Vec<u8>>]) -> HashMap<String, SoundEventDef> {
+    let mut ev = base.clone();
+    for p in packs {
+        if let Some(bytes) = pack_entry_bytes(p, "assets/minecraft/sounds.json") {
+            for (k, v) in parse_sounds_json(&bytes) {
+                ev.insert(k, v);
+            }
+        }
+    }
+    ev
+}
+
+/// Looks up a pack sound file (`<namespace>:<name>` or vanilla `<name>`) in the enabled packs,
+/// later packs taking priority.
+fn load_pack_sound(packs: &[Arc<Vec<u8>>], name: &str) -> Option<Vec<u8>> {
+    let (ns, rest) = match name.split_once(':') {
+        Some((ns, rest)) => (ns, rest),
+        None => ("minecraft", name),
+    };
+    let rest = rest.strip_suffix(".ogg").unwrap_or(rest);
+    let path = format!("assets/{ns}/sounds/{rest}.ogg");
+    for p in packs.iter().rev() {
+        if let Some(bytes) = pack_entry_bytes(p, &path) {
+            if bytes.is_empty() {
+                continue;
+            }
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 fn parse_sounds_json(bytes: &[u8]) -> HashMap<String, SoundEventDef> {
@@ -330,7 +439,7 @@ fn canonical_block_event(events: &HashMap<String, SoundEventDef>, event: &str) -
     None
 }
 
-fn loader_loop(rx: Receiver<PlayRequest>, tx: Sender<MixCmd>, cache_dir: PathBuf, target_rate: u32) {
+fn loader_loop(rx: Receiver<AudioCmd>, tx: Sender<MixCmd>, cache_dir: PathBuf, target_rate: u32) {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
@@ -343,6 +452,7 @@ fn loader_loop(rx: Receiver<PlayRequest>, tx: Sender<MixCmd>, cache_dir: PathBuf
         (index, events)
     };
     let (mut index, mut events) = load_tables(&agent);
+    let mut packs: Vec<Arc<Vec<u8>>> = Vec::new();
     if let Some(ev) = &events {
         log::info!("audio: loaded {} sound events from the 1.21.1 asset index", ev.len());
     } else {
@@ -350,11 +460,30 @@ fn loader_loop(rx: Receiver<PlayRequest>, tx: Sender<MixCmd>, cache_dir: PathBuf
     }
     let mut last_retry = std::time::Instant::now();
     let mut decoded: HashMap<String, Arc<Vec<f32>>> = HashMap::new();
-    while let Ok(req) = rx.recv() {
+    while let Ok(cmd) = rx.recv() {
+        let req = match cmd {
+            AudioCmd::Stop { tag } => {
+                let _ = tx.send(MixCmd::Stop { tag });
+                continue;
+            }
+            AudioCmd::SetPacks(new_packs) => {
+                packs = new_packs.into_iter().map(Arc::new).collect();
+                decoded.clear();
+                if let Some(base) = &events {
+                    let merged = merge_pack_events(base, &packs);
+                    log::info!("audio: applied {} resource pack(s); {} sound events active", packs.len(), merged.len());
+                    events = Some(merged);
+                }
+                continue;
+            }
+            AudioCmd::Play(req) => req,
+        };
         if events.is_none() && last_retry.elapsed() > Duration::from_secs(15) {
             let (i, e) = load_tables(&agent);
             index = i;
-            events = e;
+            events = e.map(|base| {
+                if packs.is_empty() { base } else { merge_pack_events(&base, &packs) }
+            });
             last_retry = std::time::Instant::now();
             if let Some(ev) = &events {
                 log::info!("audio: loaded {} sound events from the 1.21.1 asset index", ev.len());
@@ -363,7 +492,12 @@ fn loader_loop(rx: Receiver<PlayRequest>, tx: Sender<MixCmd>, cache_dir: PathBuf
         if events.is_none() {
             // Offline / all sources unavailable fallback: synthesize a short effect derived from the event name.
             if let Some(samples) = synth_event(&req.event, target_rate) {
-                let _ = tx.send(MixCmd { samples: Arc::new(samples), volume: req.volume, pitch: req.pitch });
+                let _ = tx.send(MixCmd::Play {
+                    samples: Arc::new(samples),
+                    volume: req.volume,
+                    pitch: req.pitch,
+                    tag: req.event.clone(),
+                });
             }
             continue;
         }
@@ -378,20 +512,30 @@ fn loader_loop(rx: Receiver<PlayRequest>, tx: Sender<MixCmd>, cache_dir: PathBuf
             continue;
         }
         if let Some(samples) = decoded.get(&file) {
-            let _ = tx.send(MixCmd { samples: samples.clone(), volume, pitch });
+            let _ = tx.send(MixCmd::Play { samples: samples.clone(), volume, pitch, tag: req.event.clone() });
             continue;
         }
-        let Some(samples) = load_sound(&agent, idx, &cache_dir, &file, target_rate) else {
-            log::debug!("audio: failed to fetch/decode sound file '{file}'");
-            continue;
+        let max_secs = if req.event.starts_with("music.") || req.event.starts_with("music_disc.") { 600.0 } else { 30.0 };
+        let samples = match load_pack_sound(&packs, &file).and_then(|bytes| decode_ogg_max(&bytes, target_rate, max_secs)) {
+            Some(s) => s,
+            None => {
+                let Some(s) = load_sound(&agent, idx, &cache_dir, &file, target_rate, max_secs) else {
+                    log::debug!("audio: failed to fetch/decode sound file '{file}'");
+                    continue;
+                };
+                s
+            }
         };
         log::debug!("audio: decoded {file} -> {} samples ({:.2}s)", samples.len(), samples.len() as f32 / target_rate as f32);
         let samples = Arc::new(samples);
-        if decoded.len() > 64 {
-            decoded.clear();
+        // Cache short effects; keep memory bounded for multi-minute music tracks.
+        if samples.len() < target_rate as usize * 30 {
+            if decoded.len() > 64 {
+                decoded.clear();
+            }
+            decoded.insert(file, samples.clone());
         }
-        decoded.insert(file, samples.clone());
-        let _ = tx.send(MixCmd { samples, volume, pitch });
+        let _ = tx.send(MixCmd::Play { samples, volume, pitch, tag: req.event.clone() });
     }
 }
 
@@ -557,11 +701,12 @@ fn load_sound(
     cache_dir: &PathBuf,
     file: &str,
     target_rate: u32,
+    max_secs: f32,
 ) -> Option<Vec<f32>> {
     let key = format!("minecraft/sounds/{file}.ogg");
     let hash = index.get(&key)?;
     let ogg_bytes = fetch_object(agent, cache_dir, hash, &key, true)?;
-    decode_ogg(&ogg_bytes, target_rate)
+    decode_ogg_max(&ogg_bytes, target_rate, max_secs)
 }
 
 fn name_hash(s: &str) -> u32 {
@@ -1203,7 +1348,7 @@ mod tests {
         let peak = pcm.iter().fold(0.0f32, |a, b| a.max(b.abs()));
         assert!(peak > 0.01, "peak {peak}");
         let (tx, rx) = channel();
-        tx.send(MixCmd { samples: Arc::new(pcm), volume: 0.5, pitch: 1.0 }).unwrap();
+        tx.send(MixCmd::Play { samples: Arc::new(pcm), volume: 0.5, pitch: 1.0, tag: "probe".into() }).unwrap();
         let mut m = Mixer::default();
         let mut out = vec![0.0f32; 1024];
         m.render(&mut out, &rx);
@@ -1213,9 +1358,14 @@ mod tests {
 
 /// Decodes an OGG Vorbis buffer to mono f32 samples resampled to `target_rate`.
 fn decode_ogg(data: &[u8], target_rate: u32) -> Option<Vec<f32>> {
+    decode_ogg_max(data, target_rate, 30.0)
+}
+
+fn decode_ogg_max(data: &[u8], target_rate: u32, max_secs: f32) -> Option<Vec<f32>> {
     let mut reader = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(data)).ok()?;
     let channels = reader.ident_hdr.audio_channels.max(1) as usize;
     let rate = reader.ident_hdr.audio_sample_rate.max(1);
+    let cap = (rate as f32 * max_secs) as usize;
     let mut mono: Vec<f32> = Vec::new();
     while let Ok(Some(packet)) = reader.read_dec_packet_itl() {
         let frames = packet.len() / channels;
@@ -1227,8 +1377,8 @@ fn decode_ogg(data: &[u8], target_rate: u32) -> Option<Vec<f32>> {
             }
             mono.push(acc / channels as f32);
         }
-        if mono.len() > rate as usize * 30 {
-            break; // safety cap: 30 s per effect
+        if mono.len() > cap {
+            break; // safety cap (30 s for effects, longer for music tracks)
         }
     }
     if mono.is_empty() {

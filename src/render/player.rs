@@ -1401,19 +1401,57 @@ pub fn build_first_person_item_mesh(
                 target.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
         } else if let Some([u0, v0, u1, v1]) = item.sprite_uv {
-            // Flat generated item model: a 1x1 quad in the XY plane at z = 0.5 (centred by the
-            // -0.5 translation in the item display transform).
-            let corners = [[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [1.0, 1.0, 0.5], [0.0, 1.0, 0.5]];
-            let uvs = [(u0, v1), (u1, v1), (u1, v0), (u0, v0)];
+            // Extruded generated item model: the sprite is a 1/16-block-thick 3D plate in the XY
+            // plane at z = 0.5 (centred by the -0.5 translation in the item display transform),
+            // like vanilla's generated item geometry, instead of a paper-thin single quad.
             let data = (1u32 << 16) | crate::world::mesh::FLAG_ITEM_ATLAS | (sky << 24) | (light_block << 28);
             let target = &mut out.cutout;
-            let base = target.vertices.len() as u32;
-            for i in 0..4 {
-                let v = xf.apply(corners[i]);
-                let w = view_to_world(v, xy_scale, cam_pos, cam_right, cam_up, cam_fwd);
-                target.vertices.push(Vertex { pos: w, uv: [uvs[i].0, uvs[i].1], data, color: [255, 255, 255, 255] });
-            }
-            target.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            let t = 1.0 / 16.0;
+            let zf = 0.5 + t * 0.5;
+            let zb = 0.5 - t * 0.5;
+            let eu = (u1 - u0) * 0.06;
+            let ev = (v1 - v0) * 0.06;
+            let mut push_quad = |pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], shade: u8| {
+                let base = target.vertices.len() as u32;
+                for i in 0..4 {
+                    let v = xf.apply(pts[i]);
+                    let w = view_to_world(v, xy_scale, cam_pos, cam_right, cam_up, cam_fwd);
+                    target.vertices.push(Vertex { pos: w, uv: uvs[i], data, color: [shade, shade, shade, 255] });
+                }
+                target.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            };
+            // Front (+Z camera side) and back.
+            push_quad(
+                [[0.0, 0.0, zf], [1.0, 0.0, zf], [1.0, 1.0, zf], [0.0, 1.0, zf]],
+                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                255,
+            );
+            push_quad(
+                [[1.0, 0.0, zb], [0.0, 0.0, zb], [0.0, 1.0, zb], [1.0, 1.0, zb]],
+                [[u1, v1], [u0, v1], [u0, v0], [u1, v0]],
+                235,
+            );
+            // Edge strips sample the sprite's border pixels so the plate has real thickness.
+            push_quad(
+                [[0.0, 0.0, zf], [1.0, 0.0, zf], [1.0, 0.0, zb], [0.0, 0.0, zb]],
+                [[u0, v1], [u1, v1], [u1, v1 - ev], [u0, v1 - ev]],
+                205,
+            );
+            push_quad(
+                [[0.0, 1.0, zb], [1.0, 1.0, zb], [1.0, 1.0, zf], [0.0, 1.0, zf]],
+                [[u0, v0 + ev], [u1, v0 + ev], [u1, v0], [u0, v0]],
+                225,
+            );
+            push_quad(
+                [[0.0, 0.0, zb], [0.0, 0.0, zf], [0.0, 1.0, zf], [0.0, 1.0, zb]],
+                [[u0 + eu, v1], [u0, v1], [u0, v0], [u0 + eu, v0]],
+                195,
+            );
+            push_quad(
+                [[1.0, 0.0, zf], [1.0, 0.0, zb], [1.0, 1.0, zb], [1.0, 1.0, zf]],
+                [[u1, v1], [u1 - eu, v1], [u1 - eu, v0], [u1, v0]],
+                185,
+            );
         }
     }
     if out.opaque.indices.is_empty() && out.cutout.indices.is_empty() {

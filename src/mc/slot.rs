@@ -28,6 +28,35 @@ pub enum BookContent {
 }
 
 /// Decoded parts of the 1.21.1 data components the container/book/sign UIs care about.
+/// Vanilla 1.21.1 potion colours indexed by potion registry protocol id.
+const POTION_COLORS: [[u8; 3]; 46] = [
+    [0x38, 0x5d, 0xc6], [0x38, 0x5d, 0xc6], [0x38, 0x5d, 0xc6], [0x00, 0xb0, 0x0f],
+    [0x1f, 0x1f, 0xa1], [0x1f, 0x1f, 0xa1], [0x6e, 0x75, 0x7f], [0x6e, 0x75, 0x7f],
+    [0xa2, 0xbd, 0x9f], [0xa2, 0xbd, 0x9f], [0xa2, 0xbd, 0x9f], [0x7d, 0x92, 0x4f],
+    [0x7d, 0x92, 0x4f], [0x7c, 0xaf, 0xc6], [0x7c, 0xaf, 0xc6], [0x7c, 0xaf, 0xc6],
+    [0x5a, 0x6c, 0x81], [0x5a, 0x6c, 0x81], [0x5a, 0x6c, 0x81], [0x75, 0x63, 0x83],
+    [0x75, 0x63, 0x83], [0x75, 0x63, 0x83], [0xb3, 0xcc, 0x1f], [0xb3, 0xcc, 0x1f],
+    [0xf8, 0x24, 0x23], [0xf8, 0x24, 0x23], [0x43, 0x0a, 0x09], [0x43, 0x0a, 0x09],
+    [0x4e, 0x93, 0x31], [0x4e, 0x93, 0x31], [0x4e, 0x93, 0x31], [0xcd, 0x5c, 0xab],
+    [0xcd, 0x5c, 0xab], [0xcd, 0x5c, 0xab], [0x93, 0x24, 0x23], [0x93, 0x24, 0x23],
+    [0x93, 0x24, 0x23], [0x48, 0x4d, 0x48], [0x48, 0x4d, 0x48], [0x23, 0x08, 0x3f],
+    [0x84, 0x35, 0x1f], [0x84, 0x35, 0x1f], [0x6b, 0x4f, 0xd0], [0x78, 0x69, 0x5a],
+    [0x99, 0xe5, 0x10], [0x8c, 0xa4, 0x66],
+];
+
+pub fn potion_color_by_id(raw_id: i32) -> Option<[u8; 3]> {
+    // Optional holders are encoded with a +1 bias (0 = absent/direct); accept the raw id too so
+    // both registry references and legacy encodings resolve.
+    let id = if raw_id >= 0 && (raw_id as usize) < POTION_COLORS.len() {
+        raw_id as usize
+    } else if raw_id > 0 && ((raw_id - 1) as usize) < POTION_COLORS.len() {
+        (raw_id - 1) as usize
+    } else {
+        return None;
+    };
+    Some(POTION_COLORS[id])
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SlotExtras {
     /// Plain-text custom item name (component 5), if any.
@@ -36,6 +65,60 @@ pub struct SlotExtras {
     pub book: Option<BookContent>,
     /// Number of banner layers for banner items (component 49).
     pub banner_layers: Option<usize>,
+    /// Banner layers as (pattern registry id, dye colour id).
+    pub banner_patterns: Vec<(i32, i32)>,
+    /// Item has enchantments (components 9/23) or a forced glint override (component 18).
+    pub has_enchantments: bool,
+    pub glint_override: Option<bool>,
+    /// Leather armour dye (component 24).
+    pub dyed_color: Option<[u8; 3]>,
+    /// Potion registry id and custom liquid colour (component 31).
+    pub potion_id: Option<i32>,
+    pub potion_color: Option<[u8; 3]>,
+    /// Tipped arrow / banner base colour index (component 50).
+    pub base_color: Option<i32>,
+    /// Armour trim material + pattern registry ids (component 35).
+    pub trim: Option<(i32, i32)>,
+    pub map_id: Option<i32>,
+    pub damage: Option<i32>,
+}
+
+impl SlotExtras {
+    pub fn glint(&self) -> bool {
+        self.glint_override.unwrap_or(self.has_enchantments)
+    }
+
+    /// Liquid colour for potions/splash/lingering potions/tipped arrows.
+    pub fn potion_rgb(&self) -> Option<[u8; 3]> {
+        self.potion_color.or_else(|| self.potion_id.and_then(potion_color_by_id))
+    }
+
+    /// Compact key of the properties that affect how a stack is rendered.
+    pub fn visual_key(&self) -> (bool, Option<[u8; 3]>, Option<[u8; 3]>, Option<i32>) {
+        (self.glint(), self.dyed_color, self.potion_rgb(), self.base_color)
+    }
+
+    /// Colour multiplied into layer0 of the item model (potion liquid, dyed leather, tipped arrow).
+    pub fn layer0_tint_for(&self, item_name: &str) -> Option<[u8; 3]> {
+        if matches!(item_name, "potion" | "splash_potion" | "lingering_potion" | "tipped_arrow") {
+            return Some(self.potion_rgb().unwrap_or([0x38, 0x5d, 0xc6]));
+        }
+        if matches!(item_name, "leather_helmet" | "leather_chestplate" | "leather_leggings" | "leather_boots") {
+            return Some(self.dyed_color.unwrap_or([0xa0, 0x65, 0x40]));
+        }
+        None
+    }
+
+    /// Cache key for the rendered 32×32 icon / item-atlas tile of a stack.
+    pub fn icon_cache_key(&self, item_name: &str) -> String {
+        let tint = self.layer0_tint_for(item_name);
+        let glint = self.glint();
+        if tint.is_none() && !glint {
+            return item_name.to_string();
+        }
+        let t = tint.unwrap_or([0, 0, 0]);
+        format!("{}#{:02x}{:02x}{:02x}:{}", item_name, t[0], t[1], t[2], glint as u8)
+    }
 }
 
 /// A full slot including its exact wire encoding (handy for protocol replies) and decoded item.
@@ -179,7 +262,7 @@ fn skip_component(r: &mut Reader, depth: usize, extras: &mut SlotExtras) -> Resu
         0 => skip_network_nbt(r)?,                      // custom_data
         1 => { let _ = r.varint()?; }                   // max_stack_size
         2 => { let _ = r.varint()?; }                   // max_damage
-        3 => { let _ = r.varint()?; }                   // damage
+        3 => { extras.damage = Some(r.varint()?); }       // damage
         4 => { let _ = r.bool()?; }                     // unbreakable
         5 => {
             // custom_name
@@ -196,7 +279,11 @@ fn skip_component(r: &mut Reader, depth: usize, extras: &mut SlotExtras) -> Resu
         }
         8 => { let _ = r.varint()?; }                   // rarity
         9 | 23 => {                                     // enchantments / stored_enchantments
-            for _ in 0..array_len(r)? {
+            let n = array_len(r)?;
+            if n > 0 {
+                extras.has_enchantments = true;
+            }
+            for _ in 0..n {
                 let _ = r.varint()?;
                 let _ = r.varint()?;
             }
@@ -239,7 +326,7 @@ fn skip_component(r: &mut Reader, depth: usize, extras: &mut SlotExtras) -> Resu
         13 => { let _ = r.varint()?; }                  // custom_model_data
         14 | 15 | 17 | 21 => {}                         // unit components
         16 => { let _ = r.varint()?; }                  // repair_cost
-        18 => { let _ = r.bool()?; }                    // glint override
+        18 => { extras.glint_override = Some(r.bool()?); } // glint override
         19 => skip_network_nbt(r)?,                     // intangible_projectile
         20 => {                                         // food
             let _ = r.varint()?;
@@ -265,9 +352,13 @@ fn skip_component(r: &mut Reader, depth: usize, extras: &mut SlotExtras) -> Resu
             let _ = r.f32()?;                           // defaultMiningSpeed
             let _ = r.varint()?;                        // damagePerBlock
         }
-        24 => { let _ = r.i32()?; let _ = r.bool()?; }  // dyed_color
+        24 => {                                         // dyed_color
+            let c = r.i32()?;
+            let _ = r.bool()?;
+            extras.dyed_color = Some([((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8]);
+        }
         25 => { let _ = r.i32()?; }                     // map_color
-        26 => { let _ = r.varint()?; }                  // map_id
+        26 => { extras.map_id = Some(r.i32()?); }       // map_id
         27 => skip_network_nbt(r)?,                     // map_decorations
         28 => { let _ = r.varint()?; }                  // map_post_processing
         29 | 30 | 52 => {                               // charged_projectiles / bundle / container
@@ -276,8 +367,13 @@ fn skip_component(r: &mut Reader, depth: usize, extras: &mut SlotExtras) -> Resu
             }
         }
         31 => {                                         // potion_contents
-            if r.bool()? { let _ = r.varint()?; }       // optional potion (registry entry)
-            if r.bool()? { let _ = r.i32()?; }          // optional custom color
+            if r.bool()? {
+                extras.potion_id = Some(r.varint()?);
+            }
+            if r.bool()? {
+                let c = r.i32()?;
+                extras.potion_color = Some([((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8]);
+            }
             for _ in 0..array_len(r)? {                 // custom effects
                 let _ = r.varint()?;
                 skip_effect_detail(r, 0)?;
@@ -323,9 +419,10 @@ fn skip_component(r: &mut Reader, depth: usize, extras: &mut SlotExtras) -> Resu
             }));
         }
         35 => {                                         // armor trim: material, pattern, show tooltip
-            let _ = r.varint()?;
-            let _ = r.varint()?;
+            let mat = r.varint()?;
+            let pat = r.varint()?;
             let _ = r.bool()?;
+            extras.trim = Some((mat, pat));
         }
         36 | 37 | 38 | 39 | 43 | 55 | 56 => skip_network_nbt(r)?,
         40 => { let _ = r.varint()?; }                  // instrument (goat horn): holder registry id
@@ -365,13 +462,15 @@ fn skip_component(r: &mut Reader, depth: usize, extras: &mut SlotExtras) -> Resu
         49 => {
             // banner_patterns: layers of (pattern holder, dye colour)
             let n = array_len(r)?;
+            extras.banner_patterns.clear();
             for _ in 0..n {
-                let _ = r.varint()?;
-                let _ = r.varint()?;
+                let pat = r.varint()?;
+                let color = r.varint()?;
+                extras.banner_patterns.push((pat, color));
             }
             extras.banner_layers = Some(n);
         }
-        50 => { let _ = r.varint()?; }                  // base_color
+        50 => { extras.base_color = Some(r.varint()?); } // base_color
         51 => {                                         // pot_decorations
             for _ in 0..array_len(r)? { let _ = r.varint()?; }
         }

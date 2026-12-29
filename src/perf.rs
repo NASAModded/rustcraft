@@ -68,6 +68,12 @@ pub struct Settings {
     pub view_bob: bool,
     /// Master volume for sound effects (0.0 - 1.0).
     pub sound_volume: f32,
+    /// Volume for background music and music discs (0.0 - 1.0).
+    pub music_volume: f32,
+    /// Enabled client resource packs (folder/file names under `<data dir>/resourcepacks`), in
+    /// application order (later entries override earlier ones).
+    #[serde(default)]
+    pub client_resource_packs: Vec<String>,
     /// Check GitHub Releases for a newer RustCraft build on startup.
     pub auto_update: bool,
     /// Rebindable keyboard controls (Settings -> Controls).
@@ -96,6 +102,8 @@ impl Default for Settings {
             target_fps: 60.0,
             view_bob: true,
             sound_volume: 0.75,
+            music_volume: 0.6,
+            client_resource_packs: Vec::new(),
             auto_update: true,
             keybindings: crate::keys::KeyBindings::default(),
         }

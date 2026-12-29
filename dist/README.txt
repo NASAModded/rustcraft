@@ -60,10 +60,11 @@ and G1GC pause tuning so animals/mobs stay responsive.
 Online-mode servers: click "Sign in with Microsoft" in the Play panel and enter the
 one-time code at https://www.microsoft.com/link, or set RUSTCRAFT_ACCESS_TOKEN and
 RUSTCRAFT_UUID before launching. Offline-mode / local servers need no credentials.
-Sound effects are real vanilla clips, downloaded on demand and cached in the data folder
-(official asset CDN first, then verified community mirrors). Block breaking, mining hits,
-footsteps, landing, attacks, hurt and UI clicks are all played locally in addition to the
-server-sent sounds.
+Sound effects, music discs and background music are real vanilla clips, downloaded on demand and
+cached in the data folder (official asset CDN first, then verified community mirrors). Block
+breaking, mining hits, footsteps, landing, attacks, hurt and UI clicks are all played locally in
+addition to the server-sent sounds. Jukebox records play in-game, background music rotates by
+dimension, and Graphics & HUD has separate Sound effects and Music & discs sliders.
 
 Features: real 1.21.1 protocol, server light (sky + block), remote players with skins and
 name tags, every mob type in 1.21.1 rendered with its EXACT vanilla model geometry and native
@@ -105,7 +106,27 @@ grindstone, stonecutter, loom, cartography table, smithing table, crafter with s
 villager trading with auto-fill/XP/uses, beacon powers, lectern reading, horse/donkey
 inventories), sign editing with in-world text rendering (standing, wall and hanging signs,
 vanilla font, dye colours, glow ink), book reading/editing/signing with up to 100 pages,
-boss bars, scoreboards, titles, Microsoft sign-in, sound effects and singleplayer worlds.
+boss bars, scoreboards, titles, Microsoft sign-in, sound effects, music and singleplayer worlds.
+
+What's new in 0.7.0 (parity push):
+- Per-state block collision shapes (slabs, stairs, fences, walls, fence gates, doors, trapdoors,
+  panes, beds, chests, hoppers, cauldrons, snow layers, carpets and more), 0.6-block step-up,
+  sneaking edge protection and cobweb slowdown.
+- Client-side block placement prediction (ghost blocks revert if the server rejects them).
+- Extruded 3D generated/handheld item models with enchantment glint sheen, dyed-leather tints and
+  potion / tipped-arrow liquid colours (in first-person hands, dropped items and inventory icons).
+- Block-entity visuals: coloured shulker boxes, beds, base-coloured banners with poles, mob heads
+  and skeleton skulls, decorated pots and bell bodies (plus existing chests, lecterns and signs).
+- Item frames (showing their held item) and entity-texture visuals for shulker bullets, llama
+  spit, evoker fangs and fishing bobbers.
+- Jukebox music discs, dimension-aware background music, Stop Sound packet handling and a
+  Music & discs volume slider.
+- Client resource packs: enable packs (folders or .zip) in Settings > Graphics & HUD > Resource
+  Packs from <data dir>\resourcepacks; server packs layer on top. Packs can override models,
+  textures, language and audio (sounds.json events and OGG files).
+Still missing versus vanilla: paintings, display entities and map art, Mojang-signed chat for
+strict online servers, elytra flight / vehicle steering, armor trim rendering, custom fonts /
+shaders / GUI layouts inside resource packs, and other Minecraft versions (1.21.1 only).
 
 Settings: click Settings (top-right of the main menu) or press Esc in-game. Tabs: Performance,
 Graphics & HUD, Account (change your username - limited to 16 characters - and see Microsoft
