@@ -17,13 +17,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
-// HDR linear scene target: identical output to the old sRGB target in the default path
-// (the blit pass writes to the sRGB swapchain), while enabling bloom and filmic tonemapping
-// when Advanced Lighting is on.
-const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+// HDR linear scene target used when Advanced Lighting is on (bloom + filmic tonemapping need
+// the extra range). When Advanced Lighting is off the scene renders to an 8-bit sRGB target
+// instead: half the colour bandwidth per rendered pixel and per blit sample (4 vs 8 bytes),
+// which matters most on integrated GPUs such as Intel UHD / Iris Xe.
+const HDR_SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const LDR_SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const CLOUD_NOISE_SIZE: usize = 64;
+/// Sun shadow map edge on discrete GPUs.
 const SHADOW_SIZE: u32 = 2048;
+/// Sun shadow map edge on integrated GPUs (4x fewer shadow texels to rasterise and filter).
+const SHADOW_SIZE_INTEGRATED: u32 = 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -44,7 +49,8 @@ struct Globals {
     /// w = animated water.
     sky_params: [f32; 4],
     light_vp: [[f32; 4]; 4],
-    /// x = shadows enabled, y = 1 / shadow map size, z = depth bias, w = unused.
+    /// x = shadows enabled, y = 1 / shadow map size, z = depth bias, w = 1 on integrated GPUs
+    /// (enables the cheaper cloud / post-processing paths).
     shadow_params: [f32; 4],
 }
 
@@ -235,6 +241,88 @@ fn make_sub_mesh(device: &wgpu::Device, data: &crate::world::mesh::MeshData) -> 
     })
 }
 
+/// Grow-only GPU vertex/index buffers for geometry that is rebuilt every frame (players, mobs,
+/// first-person hand, dropped items). Re-uploading through `queue.write_buffer` into existing
+/// buffers avoids allocating fresh wgpu buffers in the driver every frame, which is noticeably
+/// cheaper on integrated GPUs such as Intel Iris Xe.
+struct DynamicMesh {
+    vertices: Option<wgpu::Buffer>,
+    indices: Option<wgpu::Buffer>,
+    vertex_cap: u64,
+    index_cap: u64,
+    index_count: u32,
+    tris: usize,
+}
+
+impl DynamicMesh {
+    const fn new() -> Self {
+        Self { vertices: None, indices: None, vertex_cap: 0, index_cap: 0, index_count: 0, tris: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index_count == 0
+    }
+
+    fn clear(&mut self) {
+        self.index_count = 0;
+        self.tris = 0;
+    }
+
+    fn upload<V: bytemuck::Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, vertices: &[V], indices: &[u32]) {
+        if vertices.is_empty() || indices.is_empty() {
+            self.clear();
+            return;
+        }
+        let vbytes: &[u8] = bytemuck::cast_slice(vertices);
+        let ibytes: &[u8] = bytemuck::cast_slice(indices);
+        let vlen = vbytes.len() as u64;
+        let ilen = ibytes.len() as u64;
+        if self.vertices.is_none() || self.vertex_cap < vlen {
+            let cap = vlen.next_power_of_two().max(4096);
+            self.vertices = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.vertex_cap = cap;
+        }
+        if self.indices.is_none() || self.index_cap < ilen {
+            let cap = ilen.next_power_of_two().max(2048);
+            self.indices = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.index_cap = cap;
+        }
+        if let Some(vb) = &self.vertices {
+            queue.write_buffer(vb, 0, vbytes);
+        }
+        if let Some(ib) = &self.indices {
+            queue.write_buffer(ib, 0, ibytes);
+        }
+        self.index_count = indices.len() as u32;
+        self.tris = indices.len() / 3;
+    }
+
+    fn upload_mesh_data(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        data: Option<&crate::world::mesh::MeshData>,
+    ) {
+        match data {
+            Some(d) if !d.vertices.is_empty() && !d.indices.is_empty() => {
+                self.upload(device, queue, label, &d.vertices, &d.indices);
+            }
+            _ => self.clear(),
+        }
+    }
+}
+
 impl GpuChunk {
     fn from_mesh(device: &wgpu::Device, mesh: &ChunkMesh, pos: ChunkPos) -> Self {
         let make = |data: &crate::world::mesh::MeshData| -> Option<GpuSubMesh> { make_sub_mesh(device, data) };
@@ -285,24 +373,31 @@ pub struct SceneRenderer {
     opaque_pipeline: wgpu::RenderPipeline,
     cutout_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
+    /// Pixel format of the offscreen scene target: LDR sRGB by default, HDR (Rgba16Float) when
+    /// Advanced Lighting is enabled. The pipelines above are rebuilt when this toggles.
+    scene_format: wgpu::TextureFormat,
+    scene_shader: wgpu::ShaderModule,
+    scene_pl: wgpu::PipelineLayout,
     player_layout: wgpu::BindGroupLayout,
+    player_pl: wgpu::PipelineLayout,
     player_pipeline: wgpu::RenderPipeline,
+    /// Integrated GPU detected (Intel UHD / Iris Xe, AMD APU): enables the bandwidth- and
+    /// ALU-saving paths (smaller shadow map, one bloom blur iteration, 4-octave fast clouds).
+    integrated_gpu: bool,
+    shadow_size: u32,
     default_skins: [(wgpu::Texture, wgpu::BindGroup); 2],
     skins: HashMap<u128, (wgpu::Texture, wgpu::BindGroup)>,
     skin_sampler: wgpu::Sampler,
-    player_vbuf: Option<wgpu::Buffer>,
-    player_ibuf: Option<wgpu::Buffer>,
+    player_mesh: DynamicMesh,
     player_draws: Vec<(u32, u32, u128, bool)>,
-    mob_vbuf: Option<wgpu::Buffer>,
-    mob_ibuf: Option<wgpu::Buffer>,
+    mob_mesh: DynamicMesh,
     mob_draws: Vec<(u32, u32, u128, bool)>,
-    hand_vbuf: Option<wgpu::Buffer>,
-    hand_ibuf: Option<wgpu::Buffer>,
-    hand_block_opaque: Option<GpuSubMesh>,
-    hand_block_cutout: Option<GpuSubMesh>,
+    hand_mesh: DynamicMesh,
+    hand_block_opaque: DynamicMesh,
+    hand_block_cutout: DynamicMesh,
     item_atlas: wgpu::Texture,
-    world_items_opaque: Option<GpuSubMesh>,
-    world_items_cutout: Option<GpuSubMesh>,
+    world_items_opaque: DynamicMesh,
+    world_items_cutout: DynamicMesh,
     blit_layout: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
     blit_sampler: wgpu::Sampler,
@@ -323,6 +418,8 @@ pub struct SceneRenderer {
     shadow_bind_group: wgpu::BindGroup,
     shadow_pipeline: wgpu::RenderPipeline,
     text_layout: wgpu::BindGroupLayout,
+    text_shader: wgpu::ShaderModule,
+    text_pl: wgpu::PipelineLayout,
     text_pipeline: wgpu::RenderPipeline,
     text_bind_group: wgpu::BindGroup,
     _text_font_tex: wgpu::Texture,
@@ -334,6 +431,9 @@ pub struct SceneRenderer {
     target: Option<SceneTarget>,
     gpu_mesh_bytes: usize,
     visible_scratch: Vec<(f32, ChunkPos, [f32; 3], usize)>,
+    water_scratch: Vec<(f32, ChunkPos)>,
+    casters_scratch: Vec<ChunkPos>,
+    text_scratch: Vec<TextVertex>,
     feedback: RenderFeedback,
 }
 
@@ -640,8 +740,224 @@ fn append_layered(verts: &mut Vec<PlayerVertex>, idx: &mut Vec<u32>, draws: &mut
     }
 }
 
+/// Every pipeline that renders into the offscreen scene texture. Their colour target format
+/// follows the scene target (LDR sRGB by default, HDR when Advanced Lighting is on), so the set
+/// is rebuilt when that format toggles.
+struct ScenePipelines {
+    sky: wgpu::RenderPipeline,
+    opaque: wgpu::RenderPipeline,
+    cutout: wgpu::RenderPipeline,
+    water: wgpu::RenderPipeline,
+    player: wgpu::RenderPipeline,
+    text: wgpu::RenderPipeline,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scene_pipelines(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    scene_shader: &wgpu::ShaderModule,
+    scene_pl: &wgpu::PipelineLayout,
+    player_pl: &wgpu::PipelineLayout,
+    text_shader: &wgpu::ShaderModule,
+    text_pl: &wgpu::PipelineLayout,
+) -> ScenePipelines {
+    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Unorm8x4];
+    let vbuf_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &attrs,
+    };
+    let vbuf_opt = Some(vbuf_layout);
+    let make_pipeline = |label: &'static str, vs: &'static str, fs: &'static str, blend: Option<wgpu::BlendState>, cull: Option<wgpu::Face>, topology: wgpu::PrimitiveTopology, depth: Option<wgpu::DepthStencilState>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(scene_pl),
+            vertex: wgpu::VertexState {
+                module: scene_shader,
+                entry_point: Some(vs),
+                compilation_options: Default::default(),
+                buffers: if topology == wgpu::PrimitiveTopology::TriangleList && label != "sky" {
+                    std::slice::from_ref(&vbuf_opt)
+                } else {
+                    &[]
+                },
+            },
+            primitive: wgpu::PrimitiveState {
+                topology,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: cull,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: depth,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: scene_shader,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let sky = make_pipeline(
+        "sky",
+        "vs_sky",
+        "fs_sky",
+        None,
+        None,
+        wgpu::PrimitiveTopology::TriangleList,
+        Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+    );
+    let depth_opaque = wgpu::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(wgpu::CompareFunction::Less),
+        stencil: Default::default(),
+        bias: Default::default(),
+    };
+    let opaque = make_pipeline(
+        "opaque",
+        "vs_block",
+        "fs_block_opaque",
+        None,
+        Some(wgpu::Face::Back),
+        wgpu::PrimitiveTopology::TriangleList,
+        Some(depth_opaque.clone()),
+    );
+    let cutout = make_pipeline(
+        "cutout",
+        "vs_block",
+        "fs_block_cutout",
+        None,
+        None,
+        wgpu::PrimitiveTopology::TriangleList,
+        Some(depth_opaque),
+    );
+    let water = make_pipeline(
+        "water",
+        "vs_block",
+        "fs_water",
+        Some(wgpu::BlendState::ALPHA_BLENDING),
+        None,
+        wgpu::PrimitiveTopology::TriangleList,
+        Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+    );
+    let pattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4];
+    let player_vlayout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<PlayerVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &pattrs,
+    };
+    let player = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("player"),
+        layout: Some(player_pl),
+        vertex: wgpu::VertexState {
+            module: scene_shader,
+            entry_point: Some("vs_player"),
+            compilation_options: Default::default(),
+            buffers: &[Some(player_vlayout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: scene_shader,
+            entry_point: Some("fs_player"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let tattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
+    let text_vlayout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<TextVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &tattrs,
+    };
+    let text = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("rustcraft_text_pipeline"),
+        layout: Some(text_pl),
+        vertex: wgpu::VertexState {
+            module: text_shader,
+            entry_point: Some("vs_text"),
+            compilation_options: Default::default(),
+            buffers: &[Some(text_vlayout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: wgpu::DepthBiasState { constant: -2, slope_scale: -1.0, clamp: 0.0 },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: text_shader,
+            entry_point: Some("fs_text"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    ScenePipelines { sky, opaque, cutout, water, player, text }
+}
+
 impl SceneRenderer {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target_format: wgpu::TextureFormat, assets: &Assets) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target_format: wgpu::TextureFormat, assets: &Assets, integrated_gpu: bool) -> Self {
         let (atlas_tex, atlas_view) = create_atlas(device, queue, assets);
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rustcraft_globals"),
@@ -781,10 +1097,12 @@ impl SceneRenderer {
             dimension: Some(wgpu::TextureViewDimension::D3),
             ..Default::default()
         });
-        // Sun shadow map (depth-only, 2048x2048; unused unless Advanced Lighting is on).
+        // Sun shadow map (depth-only; unused unless Advanced Lighting is on). Integrated GPUs
+        // get a 1024x1024 map instead of 2048x2048 to cut shadow-pass + PCF-filter bandwidth.
+        let shadow_size = if integrated_gpu { SHADOW_SIZE_INTEGRATED } else { SHADOW_SIZE };
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rustcraft_shadow_map"),
-            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: shadow_size, height: shadow_size, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -825,117 +1143,13 @@ impl SceneRenderer {
             bind_group_layouts: &[Some(&scene_layout)],
             immediate_size: 0,
         });
+        // Vertex layout shared by the block/scene pipelines and the shadow pass.
         let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Unorm8x4];
         let vbuf_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &attrs,
         };
-        let vbuf_opt = Some(vbuf_layout);
-        let make_pipeline = |label: &'static str, vs: &'static str, fs: &'static str, blend: Option<wgpu::BlendState>, _depth_write: bool, _depth_compare: wgpu::CompareFunction, cull: Option<wgpu::Face>, topology: wgpu::PrimitiveTopology, depth: Option<wgpu::DepthStencilState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&scene_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vs),
-                    compilation_options: Default::default(),
-                    buffers: if topology == wgpu::PrimitiveTopology::TriangleList && label != "sky" {
-                        std::slice::from_ref(&vbuf_opt)
-                    } else {
-                        &[]
-                    },
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: cull,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: depth,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: SCENE_FORMAT,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let sky_pipeline = make_pipeline(
-            "sky",
-            "vs_sky",
-            "fs_sky",
-            None,
-            false,
-            wgpu::CompareFunction::Always,
-            None,
-            wgpu::PrimitiveTopology::TriangleList,
-            Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-        );
-        let depth_opaque = wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: Default::default(),
-            bias: Default::default(),
-        };
-        let opaque_pipeline = make_pipeline(
-            "opaque",
-            "vs_block",
-            "fs_block_opaque",
-            None,
-            true,
-            wgpu::CompareFunction::Less,
-            Some(wgpu::Face::Back),
-            wgpu::PrimitiveTopology::TriangleList,
-            Some(depth_opaque.clone()),
-        );
-        let cutout_pipeline = make_pipeline(
-            "cutout",
-            "vs_block",
-            "fs_block_cutout",
-            None,
-            true,
-            wgpu::CompareFunction::Less,
-            None,
-            wgpu::PrimitiveTopology::TriangleList,
-            Some(depth_opaque),
-        );
-        let water_blend = wgpu::BlendState::ALPHA_BLENDING;
-        let depth_water = wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: Default::default(),
-            bias: Default::default(),
-        };
-        let water_pipeline = make_pipeline(
-            "water",
-            "vs_block",
-            "fs_water",
-            Some(water_blend),
-            false,
-            wgpu::CompareFunction::Less,
-            None,
-            wgpu::PrimitiveTopology::TriangleList,
-            Some(depth_water),
-        );
 
         // ----- Remote players: skinned box models -----
         let player_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -963,52 +1177,6 @@ impl SceneRenderer {
             label: Some("player_pl"),
             bind_group_layouts: &[Some(&scene_layout), Some(&player_layout)],
             immediate_size: 0,
-        });
-        let pattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4];
-        let player_vlayout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<PlayerVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &pattrs,
-        };
-        let depth_player = wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: Default::default(),
-            bias: Default::default(),
-        };
-        let player_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("player"),
-            layout: Some(&player_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_player"),
-                compilation_options: Default::default(),
-                buffers: &[Some(player_vlayout)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(depth_player),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_player"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SCENE_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
         });
         let skin_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("skin_sampler"),
@@ -1142,7 +1310,8 @@ impl SceneRenderer {
                     entry_point: Some(fs_entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: SCENE_FORMAT,
+                        // Bloom passes only run with Advanced Lighting, i.e. on the HDR target.
+                        format: HDR_SCENE_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1249,7 +1418,7 @@ impl SceneRenderer {
             bind_group_layouts: &[Some(&shadow_layout)],
             immediate_size: 0,
         });
-        let shadow_vbuf = vbuf_opt.clone().unwrap();
+        let shadow_vbuf = vbuf_layout.clone();
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rustcraft_shadow_pipeline"),
             layout: Some(&shadow_pl),
@@ -1395,51 +1564,8 @@ impl SceneRenderer {
             bind_group_layouts: &[Some(&text_layout)],
             immediate_size: 0,
         });
-        let tattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
-        let text_vlayout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<TextVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &tattrs,
-        };
-        let text_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rustcraft_text_pipeline"),
-            layout: Some(&text_pl),
-            vertex: wgpu::VertexState {
-                module: &text_shader,
-                entry_point: Some("vs_text"),
-                compilation_options: Default::default(),
-                buffers: &[Some(text_vlayout)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState { constant: -2, slope_scale: -1.0, clamp: 0.0 },
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &text_shader,
-                entry_point: Some("fs_text"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SCENE_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let initial_scene_format = LDR_SCENE_FORMAT;
+        let pipelines = build_scene_pipelines(device, initial_scene_format, &shader, &scene_pipeline_layout, &player_pl, &text_shader, &text_pl);
         Self {
             target_format,
             globals_buf,
@@ -1449,28 +1575,31 @@ impl SceneRenderer {
             atlas_view,
             item_atlas_view,
             atlas_sampler,
-            sky_pipeline,
-            opaque_pipeline,
-            cutout_pipeline,
-            water_pipeline,
+            sky_pipeline: pipelines.sky,
+            opaque_pipeline: pipelines.opaque,
+            cutout_pipeline: pipelines.cutout,
+            water_pipeline: pipelines.water,
+            scene_format: initial_scene_format,
+            scene_shader: shader,
+            scene_pl: scene_pipeline_layout,
             player_layout,
-            player_pipeline,
+            player_pl,
+            player_pipeline: pipelines.player,
+            integrated_gpu,
+            shadow_size,
             default_skins: [wide_skin, slim_skin],
             skins: HashMap::new(),
             skin_sampler,
-            player_vbuf: None,
-            player_ibuf: None,
+            player_mesh: DynamicMesh::new(),
             player_draws: Vec::new(),
-            mob_vbuf: None,
-            mob_ibuf: None,
+            mob_mesh: DynamicMesh::new(),
             mob_draws: Vec::new(),
-            hand_vbuf: None,
-            hand_ibuf: None,
-            hand_block_opaque: None,
-            hand_block_cutout: None,
+            hand_mesh: DynamicMesh::new(),
+            hand_block_opaque: DynamicMesh::new(),
+            hand_block_cutout: DynamicMesh::new(),
             item_atlas,
-            world_items_opaque: None,
-            world_items_cutout: None,
+            world_items_opaque: DynamicMesh::new(),
+            world_items_cutout: DynamicMesh::new(),
             blit_layout,
             blit_pipeline,
             blit_sampler,
@@ -1491,7 +1620,9 @@ impl SceneRenderer {
             shadow_bind_group,
             shadow_pipeline,
             text_layout,
-            text_pipeline,
+            text_shader,
+            text_pl,
+            text_pipeline: pipelines.text,
             text_bind_group,
             _text_font_tex: text_font_tex,
             font_adv,
@@ -1502,12 +1633,33 @@ impl SceneRenderer {
             target: None,
             gpu_mesh_bytes: 0,
             visible_scratch: Vec::new(),
+            water_scratch: Vec::new(),
+            casters_scratch: Vec::new(),
+            text_scratch: Vec::new(),
             feedback: RenderFeedback::default(),
         }
     }
 
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.target_format
+    }
+
+    /// Switches the offscreen scene target between the default LDR sRGB format and the HDR
+    /// format used by Advanced Lighting: rebuilds the format-dependent scene pipelines and
+    /// drops the cached render targets so the next frame recreates them in the new format.
+    fn set_scene_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.scene_format == format {
+            return;
+        }
+        let pl = build_scene_pipelines(device, format, &self.scene_shader, &self.scene_pl, &self.player_pl, &self.text_shader, &self.text_pl);
+        self.sky_pipeline = pl.sky;
+        self.opaque_pipeline = pl.opaque;
+        self.cutout_pipeline = pl.cutout;
+        self.water_pipeline = pl.water;
+        self.player_pipeline = pl.player;
+        self.text_pipeline = pl.text;
+        self.scene_format = format;
+        self.target = None;
     }
 
     /// Generates and uploads the precomputed 3D cloud noise volume and rebinds it into the
@@ -1580,7 +1732,7 @@ impl SceneRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: SCENE_FORMAT,
+            format: self.scene_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -1606,7 +1758,7 @@ impl SceneRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_FORMAT,
+                format: HDR_SCENE_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
@@ -1675,20 +1827,27 @@ impl SceneRenderer {
             let settings = b.settings;
             let scale = b.render_scale.clamp(0.25, 1.0);
             let ops = std::mem::take(&mut b.mesh_ops);
-            let players = b.players.clone();
-            let mobs = b.mobs.clone();
+            // The game thread rebuilds all of these every frame in `Game::update_bridge`
+            // (and clears them on the menu), so move them out instead of deep-cloning.
+            let players = std::mem::take(&mut b.players);
+            let mobs = std::mem::take(&mut b.mobs);
             let uploads = std::mem::take(&mut b.skin_uploads);
-            let hand = b.hand.clone();
-            let hand_block = b.hand_block.clone();
-            let world_items = b.world_items.clone();
+            let hand = b.hand.take();
+            let hand_block = b.hand_block.take();
+            let world_items = b.world_items.take();
             let item_tiles = std::mem::take(&mut b.item_tile_uploads);
             let atlas_reload = b.atlas_reload.take();
             let bw = b.screen_dimensions[0];
             let bh = b.screen_dimensions[1];
-            let signs = b.signs.clone();
+            let signs = std::mem::take(&mut b.signs);
             (frame, settings, scale, ops, players, mobs, uploads, hand, hand_block, world_items, item_tiles, atlas_reload, bw, bh, signs)
         };
         let _ = (bridge_w, bridge_h);
+        // Default path renders into the 8-bit sRGB target (half the colour bandwidth); Advanced
+        // Lighting needs the HDR target for bloom + tonemapping, so swap pipelines + target when
+        // the setting toggles.
+        let want_scene_format = if settings.advanced_lighting { HDR_SCENE_FORMAT } else { LDR_SCENE_FORMAT };
+        self.set_scene_format(device, want_scene_format);
         if settings.hd_clouds && !self.cloud_noise_ready {
             self.init_cloud_noise(device, queue);
         }
@@ -1824,9 +1983,9 @@ impl SceneRenderer {
             light_vp: light_vp.to_cols_array(),
             shadow_params: [
                 if shadow_enabled { 1.0 } else { 0.0 },
-                1.0 / SHADOW_SIZE as f32,
+                1.0 / self.shadow_size as f32,
                 0.0014,
-                0.0,
+                if self.integrated_gpu { 1.0 } else { 0.0 },
             ],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -1845,7 +2004,12 @@ impl SceneRenderer {
         let planes = frustum_planes(&vp);
         let cam = v3(frame.cam_pos[0], frame.cam_pos[1], frame.cam_pos[2]);
         let max_dist = (frame.fog_end + 24.0).max(64.0);
-        let mut visible: Vec<(f32, ChunkPos, [f32; 3], usize)> = Vec::with_capacity(self.chunks.len());
+        // Reuse the visibility scratch buffer allocated on an earlier frame.
+        let mut visible = std::mem::take(&mut self.visible_scratch);
+        visible.clear();
+        if visible.capacity() < self.chunks.len() {
+            visible.reserve(self.chunks.len() - visible.capacity());
+        }
         let mut culled = 0usize;
         for (pos, c) in &self.chunks {
             let d = (v3(c.center[0], c.center[1], c.center[2]) - cam).length();
@@ -1861,11 +2025,13 @@ impl SceneRenderer {
         }
         // near chunks first for opaque; water sorted back-to-front separately
         visible.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut water_order: Vec<(f32, ChunkPos)> = visible
-            .iter()
-            .filter(|(_, p, _, _)| self.chunks.get(p).map(|c| c.water.is_some()).unwrap_or(false))
-            .map(|(d, p, _, _)| (*d, *p))
-            .collect();
+        let mut water_order = std::mem::take(&mut self.water_scratch);
+        water_order.clear();
+        for (d, p, _, _) in &visible {
+            if self.chunks.get(p).map(|c| c.water.is_some()).unwrap_or(false) {
+                water_order.push((*d, *p));
+            }
+        }
         water_order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
         // ----- Player geometry (rebuilt each frame; tiny compared to terrain) -----
@@ -1890,20 +2056,10 @@ impl SceneRenderer {
             append_layered(&mut pverts, &mut pidx, &mut pdraws, mesh, p.skin_id, p.slim);
         }
         if pdraws.is_empty() {
-            self.player_vbuf = None;
-            self.player_ibuf = None;
+            self.player_mesh.clear();
             self.player_draws.clear();
         } else {
-            self.player_vbuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("player_vbuf"),
-                contents: bytemuck::cast_slice(&pverts),
-                usage: wgpu::BufferUsages::VERTEX,
-            }));
-            self.player_ibuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("player_ibuf"),
-                contents: bytemuck::cast_slice(&pidx),
-                usage: wgpu::BufferUsages::INDEX,
-            }));
+            self.player_mesh.upload(device, queue, "player", &pverts, &pidx);
             self.player_draws = pdraws;
         }
         let players_visible = self.player_draws.len();
@@ -1930,54 +2086,29 @@ impl SceneRenderer {
             }
         }
         if mdraws.is_empty() {
-            self.mob_vbuf = None;
-            self.mob_ibuf = None;
+            self.mob_mesh.clear();
             self.mob_draws.clear();
         } else {
-            self.mob_vbuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("mob_vbuf"),
-                contents: bytemuck::cast_slice(&mverts),
-                usage: wgpu::BufferUsages::VERTEX,
-            }));
-            self.mob_ibuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("mob_ibuf"),
-                contents: bytemuck::cast_slice(&midx),
-                usage: wgpu::BufferUsages::INDEX,
-            }));
+            self.mob_mesh.upload(device, queue, "mob", &mverts, &midx);
             self.mob_draws = mdraws;
         }
 
         // ----- First-person hand: arm + held block, rebuilt each frame in camera space -----
-        let mut hand_index_count = 0u32;
+        self.hand_mesh.clear();
         if let Some(h) = &hand {
             let mesh = build_hand_mesh(h, frame.cam_pos, frame.cam_right, frame.cam_up, frame.cam_fwd);
             if !mesh.indices.is_empty() {
-                self.hand_vbuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("hand_vbuf"),
-                    contents: bytemuck::cast_slice(&mesh.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }));
-                self.hand_ibuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("hand_ibuf"),
-                    contents: bytemuck::cast_slice(&mesh.indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                }));
-                hand_index_count = mesh.indices.len() as u32;
-            } else {
-                self.hand_vbuf = None;
-                self.hand_ibuf = None;
+                self.hand_mesh.upload(device, queue, "hand", &mesh.vertices, &mesh.indices);
             }
-        } else {
-            self.hand_vbuf = None;
-            self.hand_ibuf = None;
         }
-        self.hand_block_opaque = hand_block.as_ref().and_then(|b| make_sub_mesh(device, &b.opaque));
-        self.hand_block_cutout = hand_block.as_ref().and_then(|b| make_sub_mesh(device, &b.cutout));
-        self.world_items_opaque = world_items.as_ref().and_then(|b| make_sub_mesh(device, &b.opaque));
-        self.world_items_cutout = world_items.as_ref().and_then(|b| make_sub_mesh(device, &b.cutout));
+        self.hand_block_opaque.upload_mesh_data(device, queue, "hand_block_opaque", hand_block.as_ref().map(|b| &b.opaque));
+        self.hand_block_cutout.upload_mesh_data(device, queue, "hand_block_cutout", hand_block.as_ref().map(|b| &b.cutout));
+        self.world_items_opaque.upload_mesh_data(device, queue, "world_items_opaque", world_items.as_ref().map(|b| &b.opaque));
+        self.world_items_cutout.upload_mesh_data(device, queue, "world_items_cutout", world_items.as_ref().map(|b| &b.cutout));
 
         if shadow_enabled {
-            let mut casters: Vec<ChunkPos> = Vec::new();
+            let mut casters = std::mem::take(&mut self.casters_scratch);
+            casters.clear();
             for (pos, c) in &self.chunks {
                 let d = (v3(c.center[0], c.center[1], c.center[2]) - cam).length();
                 if d < 132.0 {
@@ -1999,7 +2130,7 @@ impl SceneRenderer {
             });
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, Some(&self.shadow_bind_group), &[]);
-            for pos in casters {
+            for &pos in &casters {
                 let Some(c) = self.chunks.get(&pos) else { continue };
                 if let Some(m) = &c.opaque {
                     pass.set_vertex_buffer(0, m.vertices.slice(..));
@@ -2012,11 +2143,13 @@ impl SceneRenderer {
                     pass.draw_indexed(0..m.index_count, 0, 0..1);
                 }
             }
+            drop(pass);
+            self.casters_scratch = casters;
         }
 
-        // In-world sign text vertex upload.
+        // In-world sign text vertex upload (scratch Vec reused across frames).
         {
-            let mut tv: Vec<TextVertex> = Vec::new();
+            let mut tv = std::mem::take(&mut self.text_scratch);
             build_sign_text_vertices(&signs, &self.font_adv, &mut tv);
             self.text_vcount = tv.len() as u32;
             if !tv.is_empty() {
@@ -2035,6 +2168,7 @@ impl SceneRenderer {
                     queue.write_buffer(vb, 0, bytemuck::cast_slice(&tv));
                 }
             }
+            self.text_scratch = tv;
         }
         let target = self.target.as_ref().unwrap();
         let clear = if settings.show_sky && underwater < 0.5 {
@@ -2104,27 +2238,33 @@ impl SceneRenderer {
                 }
             }
             // Dropped item entities: block cubes (opaque) and item sprites (cutout).
-            if let Some(m) = &self.world_items_opaque {
-                pass.set_pipeline(&self.opaque_pipeline);
-                pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                draw_calls += 1;
-                opaque_tris += m.tris;
+            if !self.world_items_opaque.is_empty() {
+                let m = &self.world_items_opaque;
+                if let (Some(vb), Some(ib)) = (&m.vertices, &m.indices) {
+                    pass.set_pipeline(&self.opaque_pipeline);
+                    pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    opaque_tris += m.tris;
+                }
             }
-            if let Some(m) = &self.world_items_cutout {
-                pass.set_pipeline(&self.cutout_pipeline);
-                pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                draw_calls += 1;
-                cutout_tris += m.tris;
+            if !self.world_items_cutout.is_empty() {
+                let m = &self.world_items_cutout;
+                if let (Some(vb), Some(ib)) = (&m.vertices, &m.indices) {
+                    pass.set_pipeline(&self.cutout_pipeline);
+                    pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    cutout_tris += m.tris;
+                }
             }
             // Remote players (before translucent water so they show through it correctly)
             if !self.player_draws.is_empty() {
-                if let (Some(vb), Some(ib)) = (&self.player_vbuf, &self.player_ibuf) {
+                if let (Some(vb), Some(ib)) = (&self.player_mesh.vertices, &self.player_mesh.indices) {
                     pass.set_pipeline(&self.player_pipeline);
                     pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
@@ -2144,7 +2284,7 @@ impl SceneRenderer {
             }
             // Mobs share the player box-model pipeline with their own entity textures.
             if !self.mob_draws.is_empty() {
-                if let (Some(vb), Some(ib)) = (&self.mob_vbuf, &self.mob_ibuf) {
+                if let (Some(vb), Some(ib)) = (&self.mob_mesh.vertices, &self.mob_mesh.indices) {
                     pass.set_pipeline(&self.player_pipeline);
                     pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
@@ -2188,40 +2328,49 @@ impl SceneRenderer {
             }
             // First-person view model: held block cube, then the arm, then the held-item sprite
             // (cutout) in front so the item reads as being held right at the hand.
-            if let Some(m) = &self.hand_block_opaque {
-                pass.set_pipeline(&self.opaque_pipeline);
-                pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                draw_calls += 1;
-                player_tris += m.tris;
+            if !self.hand_block_opaque.is_empty() {
+                let m = &self.hand_block_opaque;
+                if let (Some(vb), Some(ib)) = (&m.vertices, &m.indices) {
+                    pass.set_pipeline(&self.opaque_pipeline);
+                    pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    player_tris += m.tris;
+                }
             }
-            if hand_index_count > 0 {
-                if let (Some(vb), Some(ib)) = (&self.hand_vbuf, &self.hand_ibuf) {
+            if !self.hand_mesh.is_empty() {
+                if let (Some(vb), Some(ib)) = (&self.hand_mesh.vertices, &self.hand_mesh.indices) {
                     pass.set_pipeline(&self.player_pipeline);
                     pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
                     pass.set_bind_group(1, Some(&self.default_skins[0].1), &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
                     pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..hand_index_count, 0, 0..1);
+                    pass.draw_indexed(0..self.hand_mesh.index_count, 0, 0..1);
                     draw_calls += 1;
-                    player_tris += (hand_index_count / 3) as usize;
+                    player_tris += self.hand_mesh.tris;
                 }
             }
-            if let Some(m) = &self.hand_block_cutout {
-                pass.set_pipeline(&self.cutout_pipeline);
-                pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                draw_calls += 1;
-                player_tris += m.tris;
+            if !self.hand_block_cutout.is_empty() {
+                let m = &self.hand_block_cutout;
+                if let (Some(vb), Some(ib)) = (&m.vertices, &m.indices) {
+                    pass.set_pipeline(&self.cutout_pipeline);
+                    pass.set_bind_group(0, Some(&self.scene_bind_group), &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    player_tris += m.tris;
+                }
             }
         }
+        self.water_scratch = water_order;
         if settings.advanced_lighting {
-            // Bloom: thresholded bright-pass downsample + two separable Gaussian iterations
-            // at quarter resolution (5 tiny fullscreen passes, skipped entirely when off).
+            // Bloom: thresholded bright-pass downsample + separable Gaussian iterations at
+            // quarter resolution (5 tiny fullscreen passes on discrete GPUs, 3 on integrated
+            // GPUs; skipped entirely when Advanced Lighting is off).
+            let bloom_iters = if self.integrated_gpu { 1 } else { 2 };
             let target = self.target.as_ref().unwrap();
             let mut bloom_pass = |pipeline: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, dst: &wgpu::TextureView| {
                 let att = [Some(wgpu::RenderPassColorAttachment {
@@ -2246,7 +2395,7 @@ impl SceneRenderer {
                 pass.draw(0..3, 0..1);
             };
             bloom_pass(&self.bloom_extract_pipeline, &target.bloom_extract_bg, &target.bloom_a_view);
-            for _ in 0..2 {
+            for _ in 0..bloom_iters {
                 bloom_pass(&self.bloom_blur_pipeline, &target.bloom_blur_h_bg, &target.bloom_b_view);
                 bloom_pass(&self.bloom_blur_pipeline, &target.bloom_blur_v_bg, &target.bloom_a_view);
             }
@@ -2305,7 +2454,16 @@ impl CallbackTrait for SceneCallback {
 }
 
 pub fn install_scene_renderer(render_state: &egui_wgpu::RenderState, assets: &Assets) {
-    let renderer = SceneRenderer::new(&render_state.device, &render_state.queue, render_state.target_format, assets);
+    let info = render_state.adapter.get_info();
+    let integrated_gpu = matches!(info.device_type, wgpu::DeviceType::IntegratedGpu);
+    if integrated_gpu {
+        log::info!(
+            "scene renderer: integrated GPU '{}' - default scene target is 8-bit sRGB (HDR only with Advanced Lighting), {}px shadow map, 1 bloom blur iteration, 4-octave fast clouds",
+            info.name,
+            SHADOW_SIZE_INTEGRATED
+        );
+    }
+    let renderer = SceneRenderer::new(&render_state.device, &render_state.queue, render_state.target_format, assets, integrated_gpu);
     render_state.renderer.write().callback_resources.insert(renderer);
 }
 

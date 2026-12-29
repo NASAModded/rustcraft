@@ -113,10 +113,12 @@ inside the client rather than being bolted on after the fact.
 
 ### Vanilla-faithful rendering
 - `wgpu` renderer running inside an egui paint callback: sky, terrain, cutout, player and water passes render to an
-  offscreen linear-HDR (`Rgba16Float`) target at the selected dynamic resolution, then blit and sharpen into the
-  swapchain under a native-resolution HUD. With **Advanced Lighting** enabled the blit also composites bloom and
-  applies tonemapping and a 2048² sun shadow map is rendered before the scene; with it off the blit is a straight
-  sharpen/pass-through, the optional bloom and shadow passes are never encoded and the shadow texture stays unused.
+  offscreen target at the selected dynamic resolution, then blit and sharpen into the swapchain under a
+  native-resolution HUD. The default target is 8-bit sRGB (`Rgba8UnormSrgb`, half the colour bandwidth of HDR);
+  enabling **Advanced Lighting** switches the target to linear HDR (`Rgba16Float`), composites bloom in the blit and
+  applies tonemapping, and a sun shadow map (2048², or 1024² on integrated GPUs) is rendered before the scene. With
+  Advanced Lighting off the blit is a straight sharpen/pass-through, the optional bloom and shadow passes are never
+  encoded and the shadow texture stays unused.
 - **Water:** the water surface is no longer mostly see-through: a deep blue-green body tint with high baseline
   opacity (82% default, 87% with Advanced Lighting) and a stronger Fresnel sky reflection, layered scrolling wave
   normals (four analytic swells for richer ripples), sun glitter highlights and the vanilla `water_still` texture on
@@ -358,15 +360,15 @@ RustCraft's optimizer is not a wrapper around another launcher — every feature
 
 | Optimization | What it does |
 | --- | --- |
-| **Parallel chunk meshing** | A worker pool (default: cores − 1, clamped to 4–8 threads) bakes chunk meshes off the game thread from immutable `Arc<Chunk>` snapshots. Stale jobs are version-checked and dropped. |
+| **Parallel chunk meshing** | A worker pool bakes chunk meshes off the game thread from immutable `Arc<Chunk>` snapshots. Placement is topology-aware: on hybrid CPUs (Intel 12th gen+: P-cores + E-cores) it runs one worker per E-core, pinned at below-normal priority, so the P-cores stay free for the game/render thread; on homogeneous CPUs it pins one worker per physical core except the first (e.g. a single worker on a 2C/4T laptop) so the game thread keeps a core of its own; single-core/unknown hosts fall back to OS placement. The mesher pre-bakes the 3x3 neighborhood into a flat state table, so the inner loop has no hash lookups, block-name searches or per-corner heap allocations, and it is compiled with AVX2/FMA/BMI2 for runtime selection on CPUs that support it. Stale jobs are version-checked and dropped. |
 | **Hidden-face culling** | Only block faces exposed to air/transparent neighbours become quads. Emissive blocks and same-block glass/leaves/water/ice neighbours use explicit rules. |
 | **Baked ambient occlusion + smooth light** | Per-vertex AO and smooth sky/block light are computed once at mesh time and packed into the vertex stream (no extra lighting pass). |
 | **Frustum + distance culling** | Each frame, chunk AABBs are tested against the six frustum planes and the effective render distance; skipped chunks are reported live. Players are culled the same way. |
 | **Time-sliced GPU uploads** | Finished meshes go through an upload queue with a budget of 5 uploads/frame (2/frame when the frame budget is already strained). |
 | **Dynamic resolution scaling** | Engine-native render-scale adjustment (0.50×–1.00×) targeting a configurable FPS goal, followed by a contrast-adaptive sharpening blit. HUD stays native. |
 | **Adaptive render distance** | In Performance mode, sustained frame overruns trim the visible chunk radius (with recovery hysteresis) without touching the server. |
-| **Cloud modes** | Fast clouds cost one rotated 5-octave gradient-noise lookup per sky pixel (a single shader branch skips them entirely when clouds are off); Realistic Clouds lazily builds a 64³ Perlin-Worley noise volume once, marches 34 steps through the cloud slab with two-probe self-shadowing, early termination and can be disabled for zero cost. |
-| **Optional HDR pipeline** | The scene target is linear `Rgba16Float`. Default mode blits with only a sharpen pass; Advanced Lighting adds a 2048² depth-only sun shadow pass (nearby chunks only, disabled below ~2° sun elevation), 5 quarter-resolution bloom passes and a tonemap/grade in the blit. Both optional features default to off. |
+| **Cloud modes** | Fast clouds cost one rotated gradient-noise lookup per sky pixel (5 octaves, or 4 on integrated GPUs; a single shader branch skips them entirely when clouds are off); Realistic Clouds lazily builds a 64³ Perlin-Worley noise volume once, marches 34 steps through the cloud slab with two-probe self-shadowing, early termination and can be disabled for zero cost. |
+| **Optional HDR pipeline** | The default scene target is 8-bit sRGB (`Rgba8UnormSrgb`), so the default blit only reads 4 bytes/pixel and the optional bloom/shadow passes are never encoded. Advanced Lighting switches the target to linear `Rgba16Float` and adds a depth-only sun shadow pass (2048², or 1024² on integrated GPUs; nearby chunks only, disabled below ~2° sun elevation), quarter-resolution bloom (two blur iterations, one on integrated GPUs) and a tonemap/grade in the blit. Both optional features default to off. |
 | **Optimizer modes** | Quality, Balanced and Performance presets on the main menu and in-game. |
 | **Live telemetry** | FPS, average/p99 frame time, mesh timings, per-frame visible/culled chunks, draw calls, triangle split (opaque/cutout/water/players), GPU mesh memory and an optimizer action log. |
 
@@ -509,6 +511,8 @@ src/
                        combat/actions, camera modes, chat
   local.rs             singleplayer worlds: world list/metadata, server jar download, local server process
   perf.rs              settings, optimizer modes, frame-time stats, adaptive resolution / render distance
+  hybrid.rs            CPU topology detection (Intel P/E cores, physical cores) + worker placement / pinning helpers
+  simd.rs              runtime x86-64 AVX2/FMA/BMI2 dispatch for the mesher, chunk unpacking and light engine
   math.rs              column-major matrix/vector math, camera, frustum planes + AABB tests
   nbt.rs               network NBT reader/skipper + chat component flattening / translation handling
   mc/
@@ -525,7 +529,7 @@ src/
     chunk.rs           chunk storage + paletted-container decoder + light + section block updates + sign block entities
     signs.rs           sign block-entity NBT (front/back messages, dye colour, glowing, waxed) + dye colour tables
     mesh.rs            hidden-face culling, AO, smooth light, quad emission, 28-byte vertex format
-    mesher.rs          background mesh worker pool
+    mesher.rs          background mesh worker pool (topology-aware core pinning)
   render/
     mod.rs             shared render bridge, settings, feedback, sky/time-of-day palette
     renderer.rs        HDR offscreen scene target, 2048² sun shadow map + depth pass, bloom chain, pipelines, skins/armor/overlay layers, mobs, dropped/held items, hand, GPU chunk cache, 3D cloud noise, atlas hot-swap, blit

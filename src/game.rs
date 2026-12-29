@@ -844,6 +844,15 @@ pub struct Game {
     pub connect_timer: f32,
     pub fps_time: f32,
     pub last_ping_ms: Option<u32>,
+
+    // Reusable `update_bridge` scratch buffers: these collections are rebuilt every frame, so
+    // they are kept on the game and cleared instead of allocating fresh maps/vecs per frame.
+    held_scratch: HashMap<i32, crate::render::HeldItemRender>,
+    offhand_scratch: HashMap<i32, crate::render::HeldItemRender>,
+    remote_held_scratch: HashMap<i32, crate::render::HeldItemRender>,
+    remote_offhand_scratch: HashMap<i32, crate::render::HeldItemRender>,
+    slots_scratch: Vec<(i32, Option<(i32, i32)>)>,
+    armor_scratch: Vec<crate::render::EquipRender>,
 }
 
 impl Game {
@@ -983,6 +992,12 @@ impl Game {
             connect_timer: 0.0,
             fps_time: 0.0,
             last_ping_ms: None,
+            held_scratch: HashMap::new(),
+            offhand_scratch: HashMap::new(),
+            remote_held_scratch: HashMap::new(),
+            remote_offhand_scratch: HashMap::new(),
+            slots_scratch: Vec::new(),
+            armor_scratch: Vec::new(),
         }
     }
 
@@ -4730,41 +4745,50 @@ impl Game {
         let time = self.time_seconds;
 
         // ----- resolve held items first (needs &mut self for dynamic item-atlas tiles) -----
-        let mut entity_held: HashMap<i32, crate::render::HeldItemRender> = HashMap::new();
-        let slots: Vec<(i32, Option<(i32, i32)>)> = self.entities.values().filter(|e| !e.dying).map(|e| (e.id, e.equip[0])).collect();
-        for (id, slot) in slots {
+        // Reuse the scratch maps/vec instead of allocating four HashMaps and four Vecs per frame.
+        let mut entity_held = std::mem::take(&mut self.held_scratch);
+        let mut entity_offhand = std::mem::take(&mut self.offhand_scratch);
+        let mut remote_held = std::mem::take(&mut self.remote_held_scratch);
+        let mut remote_offhand = std::mem::take(&mut self.remote_offhand_scratch);
+        entity_held.clear();
+        entity_offhand.clear();
+        remote_held.clear();
+        remote_offhand.clear();
+        let mut slots = std::mem::take(&mut self.slots_scratch);
+        slots.clear();
+        slots.extend(self.entities.values().filter(|e| !e.dying).map(|e| (e.id, e.equip[0])));
+        for (id, slot) in slots.drain(..) {
             if let Some(h) = self.held_render(slot) {
                 entity_held.insert(id, h);
             }
         }
-        let mut remote_held: HashMap<i32, crate::render::HeldItemRender> = HashMap::new();
-        let rslots: Vec<(i32, Option<(i32, i32)>)> = self.remote_players.iter().map(|(id, p)| (*id, p.equip[0])).collect();
-        for (id, slot) in rslots {
-            if let Some(h) = self.held_render(slot) {
-                remote_held.insert(id, h);
-            }
-        }
-        let mut entity_offhand: HashMap<i32, crate::render::HeldItemRender> = HashMap::new();
-        let offslots: Vec<(i32, Option<(i32, i32)>)> = self.entities.values().filter(|e| !e.dying).map(|e| (e.id, e.equip[1])).collect();
-        for (id, slot) in offslots {
+        slots.extend(self.entities.values().filter(|e| !e.dying).map(|e| (e.id, e.equip[1])));
+        for (id, slot) in slots.drain(..) {
             if let Some(h) = self.held_render(slot) {
                 entity_offhand.insert(id, h);
             }
         }
-        let mut remote_offhand: HashMap<i32, crate::render::HeldItemRender> = HashMap::new();
-        let roffslots: Vec<(i32, Option<(i32, i32)>)> = self.remote_players.iter().map(|(id, p)| (*id, p.equip[1])).collect();
-        for (id, slot) in roffslots {
+        slots.extend(self.remote_players.iter().map(|(id, p)| (*id, p.equip[0])));
+        for (id, slot) in slots.drain(..) {
+            if let Some(h) = self.held_render(slot) {
+                remote_held.insert(id, h);
+            }
+        }
+        slots.extend(self.remote_players.iter().map(|(id, p)| (*id, p.equip[1])));
+        for (id, slot) in slots.drain(..) {
             if let Some(h) = self.held_render(slot) {
                 remote_offhand.insert(id, h);
             }
         }
+        self.slots_scratch = slots;
         let self_equip_slots = self.local_player_equip();
         let self_equip = self.equip_render(&self_equip_slots);
         let self_held = self.held_render(self.hotbar[self.selected_slot].as_ref().map(|s| (s.item_id, s.count as i32)));
         let self_off_held = self.offhand_stack().and_then(|s| self.held_render(Some((s.item_id, s.count as i32))));
 
         // Armor layer textures needed by visible players / mobs.
-        let mut armor_needed: Vec<crate::render::EquipRender> = Vec::new();
+        let mut armor_needed = std::mem::take(&mut self.armor_scratch);
+        armor_needed.clear();
         for p in self.remote_players.values() {
             armor_needed.push(self.equip_render(&p.equip));
         }
@@ -4776,9 +4800,10 @@ impl Game {
         if cam_mode != 0 {
             armor_needed.push(self_equip);
         }
-        for eq in armor_needed {
-            self.collect_armor_uploads(eq);
+        for i in 0..armor_needed.len() {
+            self.collect_armor_uploads(armor_needed[i]);
         }
+        self.armor_scratch = armor_needed;
 
         // ----- players (remote + local body in third person) -----
         let mut players: Vec<PlayerRender> = Vec::new();
@@ -4849,8 +4874,13 @@ impl Game {
             (eye.y + fwd.y * 0.6) as f64,
             (eye.z + fwd.z * 0.6) as f64,
         );
-        let main_item = self.hand_main_rendered.clone().and_then(|s| self.hand_item_render(&s));
-        let off_item = self.hand_off_rendered.clone().and_then(|s| self.hand_item_render(&s));
+        // Take/put-back avoids cloning the rendered stacks just to satisfy the &mut self borrow.
+        let main_stack = self.hand_main_rendered.take();
+        let main_item = main_stack.as_ref().and_then(|s| self.hand_item_render(s));
+        self.hand_main_rendered = main_stack;
+        let off_stack = self.hand_off_rendered.take();
+        let off_item = off_stack.as_ref().and_then(|s| self.hand_item_render(s));
+        self.hand_off_rendered = off_stack;
         let hand = crate::render::HandRender {
             swing_main: swing_progress,
             swing_off: 0.0,
@@ -4896,8 +4926,10 @@ impl Game {
                 }
             }
         }
-        let ent_snapshot: Vec<WorldEntity> = self.entities.values().cloned().collect();
-        for e in &ent_snapshot {
+        // Move the entity map out for the duration of this loop (none of the helpers called
+        // below read `self.entities`), so entities are not cloned every frame.
+        let entities = std::mem::take(&mut self.entities);
+        for e in entities.values() {
             if e.orb {
                 continue;
             }
@@ -5042,6 +5074,7 @@ impl Game {
                 anim: e.anim.mob,
             });
         }
+        self.entities = entities;
         for (kind, tex, skin_id, native) in mob_skins_needed {
             self.mob_skins_uploaded.insert(kind);
             if let Some((w, h, rgba)) = self.assets.jar_png(tex) {
@@ -5163,6 +5196,10 @@ impl Game {
         }
 
         let signs = self.collect_sign_render(cam_pos, env.daylight);
+        self.held_scratch = entity_held;
+        self.offhand_scratch = entity_offhand;
+        self.remote_held_scratch = remote_held;
+        self.remote_offhand_scratch = remote_offhand;
         let mut b = self.bridge.lock().unwrap();
         b.signs = signs;
         b.frame = FrameData {

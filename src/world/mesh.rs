@@ -5,8 +5,6 @@ use crate::world::assets::{Assets, BakedState, ATLAS_SIZE};
 use crate::world::chunk::{Chunk, CS};
 use crate::world::registry::Registry;
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashSet;
-use std::sync::Arc;
 
 pub const FACE_DOWN: u8 = 0;
 pub const FACE_UP: u8 = 1;
@@ -139,11 +137,41 @@ fn is_skip_same_name(name: &str) -> bool {
     name.contains("glass") || name.contains("leaves") || name.contains("ice") || name.contains("water")
 }
 
-fn occludes(state: u16, states: &std::collections::HashMap<u32, Arc<BakedState>>) -> bool {
-    if state == 0 {
-        return false;
+/// Per-state data used by the inner meshing loop. Block-name checks (string searches) are done
+/// once per distinct state instead of once per block.
+struct MeshState<'a> {
+    state: &'a BakedState,
+    is_foliage: bool,
+    skip_same: bool,
+}
+
+/// Flat block-state-id -> `MeshState` lookup for the 3x3 chunk neighborhood. Block-state ids
+/// are `u16`, so a dense index table is small (128 KiB) and a single array load replaces a
+/// SipHash `HashMap` lookup in the hottest parts of the mesher (every block, face-cull
+/// neighbour and ambient-occlusion cell).
+struct StateTable<'a> {
+    index: Vec<u16>,
+    models: Vec<MeshState<'a>>,
+}
+
+impl<'a> StateTable<'a> {
+    const MISSING: u16 = u16::MAX;
+
+    #[inline]
+    fn get(&self, state: u16) -> Option<&MeshState<'a>> {
+        let idx = self.index[state as usize];
+        if idx == Self::MISSING {
+            None
+        } else {
+            self.models.get(idx as usize)
+        }
     }
-    states.get(&(state as u32)).map(|s| s.is_opaque).unwrap_or(false)
+
+    /// True when `state` is a full opaque cube (hides neighbouring faces and AO samples).
+    #[inline]
+    fn occludes(&self, state: u16) -> bool {
+        state != 0 && self.get(state).map(|m| m.state.is_opaque).unwrap_or(false)
+    }
 }
 
 fn face_from_quad(q: &crate::world::assets::BakedQuad) -> u8 {
@@ -188,9 +216,10 @@ fn normal_axis(dir: u8) -> usize {
 }
 
 /// Computes ambient occlusion level and smooth (sky, block) light for one face corner.
+#[inline]
 fn corner_ao_light(
     view: &ChunkView,
-    states: &std::collections::HashMap<u32, Arc<BakedState>>,
+    table: &StateTable,
     lx: i32,
     y: i32,
     lz: i32,
@@ -200,18 +229,23 @@ fn corner_ao_light(
     let n = FACE_DIRS[dir as usize];
     let q = [lx + n.0, y + n.1, lz + n.2];
     let na = normal_axis(dir);
-    let tangents: Vec<usize> = (0..3).filter(|a| *a != na).collect();
-    let mut signs = [0i32; 2];
-    for (i, a) in tangents.iter().enumerate() {
-        signs[i] = if vpos[*a] > 0.5 { 1 } else { -1 };
-    }
+    // Fixed-size tangent axes: no heap allocation per face corner.
+    let tangents: [usize; 2] = match na {
+        0 => [1, 2],
+        1 => [0, 2],
+        _ => [0, 1],
+    };
+    let signs = [
+        if vpos[tangents[0]] > 0.5 { 1 } else { -1 },
+        if vpos[tangents[1]] > 0.5 { 1 } else { -1 },
+    ];
     let cell = |t0: i32, t1: i32| -> [i32; 3] {
         let mut p = q;
         p[tangents[0]] += t0;
         p[tangents[1]] += t1;
         p
     };
-    let sample_occ = |p: [i32; 3]| occludes(view.get(p[0], p[1], p[2]), states);
+    let sample_occ = |p: [i32; 3]| table.occludes(view.get(p[0], p[1], p[2]));
     let c1 = cell(signs[0], 0);
     let c2 = cell(0, signs[1]);
     let c3 = cell(signs[0], signs[1]);
@@ -286,14 +320,34 @@ fn push_quad(
 }
 
 /// Builds the mesh for `view.center`. All block states in the 3x3 neighborhood are baked on demand.
+/// Dispatches to an AVX2/FMA/BMI2 build of the same code when the CPU supports it.
 pub fn mesh_chunk(view: &ChunkView, assets: &Assets, registry: &Registry) -> ChunkMesh {
-    // Pre-bake every state that can appear in this neighborhood, then use lock-free reads.
-    let mut needed: HashSet<u16> = HashSet::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::simd::avx2_fma_bmi2() {
+            // SAFETY: the CPU supports AVX2, FMA and BMI2 (checked above).
+            return unsafe { mesh_chunk_avx2(view, assets, registry) };
+        }
+    }
+    mesh_chunk_impl(view, assets, registry)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma,bmi2")]
+unsafe fn mesh_chunk_avx2(view: &ChunkView, assets: &Assets, registry: &Registry) -> ChunkMesh {
+    mesh_chunk_impl(view, assets, registry)
+}
+
+#[inline(always)]
+fn mesh_chunk_impl(view: &ChunkView, assets: &Assets, registry: &Registry) -> ChunkMesh {
+    // Collect every state id that can appear in this neighborhood in a 65536-bit bitset
+    // (u16 states), so the 3x3 neighborhood is scanned with no hashing or per-block allocation.
+    let mut present = [0u64; 1024];
     let mut collect = |c: &Chunk| {
         for sec in c.sections.iter().flatten() {
             for &s in sec.iter() {
                 if s != 0 {
-                    needed.insert(s);
+                    present[(s >> 6) as usize] |= 1u64 << (s & 63);
                 }
             }
         }
@@ -302,8 +356,30 @@ pub fn mesh_chunk(view: &ChunkView, assets: &Assets, registry: &Registry) -> Chu
     for n in view.neighbors.iter().flatten() {
         collect(n);
     }
-    assets.ensure_states(needed.into_iter(), registry);
+    let mut needed: Vec<u16> = Vec::new();
+    for (w, &word) in present.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let t = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            needed.push((w * 64 + t) as u16);
+        }
+    }
+    // Pre-bake every state that can appear in this neighborhood, then use lock-free reads.
+    assets.ensure_states(needed.iter().copied(), registry);
     let states = assets.read_states();
+    // Build the flat state table once for this neighborhood: every hash-map lookup and
+    // block-name search below is replaced by an array index / precomputed flag.
+    let mut index = vec![StateTable::MISSING; 65536];
+    let mut models: Vec<MeshState> = Vec::with_capacity(needed.len());
+    for &s in &needed {
+        let Some(m) = states.get(&(s as u32)) else { continue };
+        let name = registry.block_name(m.block);
+        let is_foliage = !m.is_cross && (name.contains("leaves") || name.contains("vine") || name.contains("azalea"));
+        index[s as usize] = models.len() as u16;
+        models.push(MeshState { state: m, is_foliage, skip_same: is_skip_same_name(name) });
+    }
+    let table = StateTable { index, models };
 
     let mut mesh = ChunkMesh {
         min_y: i32::MAX,
@@ -327,7 +403,8 @@ pub fn mesh_chunk(view: &ChunkView, assets: &Assets, registry: &Registry) -> Chu
                     if state == 0 {
                         continue;
                     }
-                    let Some(model) = states.get(&(state as u32)) else { continue };
+                    let Some(ms) = table.get(state) else { continue };
+                    let model = ms.state;
                     if model.quads.is_empty() {
                         continue;
                     }
@@ -336,33 +413,26 @@ pub fn mesh_chunk(view: &ChunkView, assets: &Assets, registry: &Registry) -> Chu
                     let is_opaque = model.is_opaque;
                     let is_cross = model.is_cross;
                     let emissive = model.emissive;
-                    let is_foliage = {
-                        let name = registry.block_name(model.block);
-                        (name.contains("leaves") || name.contains("vine") || name.contains("azalea")) && !is_cross
-                    };
+                    let is_foliage = ms.is_foliage;
+                    let skip_same = ms.skip_same;
                     for quad in &model.quads {
                         let face = face_from_quad(quad);
-                        let mut cull_check = quad.cull.is_some();
+                        let cull_check = quad.cull.is_some();
                         let mut visible = true;
                         if let Some(c) = quad.cull {
                             let d = FACE_DIRS[c as usize];
                             let nb = view.get(lx + d.0, y + d.1, lz + d.2);
                             if nb != 0 {
-                                let nb_model = states.get(&(nb as u32));
-                                let nb_opaque = nb_model.map(|m| m.is_opaque).unwrap_or(false);
-                                if nb_opaque {
+                                if table.occludes(nb) {
                                     visible = false;
-                                } else if !is_water {
-                                    if let Some(nbm) = nb_model {
-                                        if !is_opaque
-                                            && nbm.block == model.block
-                                            && is_skip_same_name(registry.block_name(model.block))
-                                        {
-                                            visible = false;
-                                        }
+                                } else if is_water {
+                                    if nb == state {
+                                        visible = false;
                                     }
-                                } else if nb == state {
-                                    visible = false;
+                                } else if !is_opaque && skip_same {
+                                    if table.get(nb).map(|nbm| nbm.state.block == model.block).unwrap_or(false) {
+                                        visible = false;
+                                    }
                                 }
                             }
                         }
@@ -378,7 +448,7 @@ pub fn mesh_chunk(view: &ChunkView, assets: &Assets, registry: &Registry) -> Chu
                         let mut block_light = [0u8; 4];
                         if cull_check && !is_water && !is_cross {
                             for i in 0..4 {
-                                let (lvl, s, b) = corner_ao_light(view, &states, lx, y, lz, face, quad.pos[i]);
+                                let (lvl, s, b) = corner_ao_light(view, &table, lx, y, lz, face, quad.pos[i]);
                                 ao[i] = ao_brightness(lvl);
                                 sky[i] = s;
                                 block_light[i] = b;

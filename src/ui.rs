@@ -3022,7 +3022,14 @@ fn draw_performance_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Ga
                 }
                 ui.end_row();
             });
-            ui.label(RichText::new(format!("Driveable chunks on screen: {}  -  server view distance: {}  -  mesh threads: {}", game.effective_render_distance(), game.server_view_distance, game.pool.threads)).size(11.5).color(COL_DIM));
+            let mesh_threads = if game.pool.e_core_workers > 0 {
+                format!("{} ({} pinned to E-cores)", game.pool.threads, game.pool.e_core_workers)
+            } else if game.pool.pinned_workers > 0 {
+                format!("{} (pinned to {} dedicated cores)", game.pool.threads, game.pool.pinned_workers)
+            } else {
+                format!("{}", game.pool.threads)
+            };
+            ui.label(RichText::new(format!("Driveable chunks on screen: {}  -  server view distance: {}  -  mesh threads: {}", game.effective_render_distance(), game.server_view_distance, mesh_threads)).size(11.5).color(COL_DIM));
             changed |= ui.checkbox(&mut game.settings.vsync, RichText::new("VSync").color(COL_TEXT)).changed();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Max FPS").size(13.0).color(COL_MUTED));
@@ -3059,7 +3066,13 @@ fn draw_performance_tab(outer: &mut egui::Ui, state: &mut UiState, game: &mut Ga
                 ui.add_space(2.0);
                 let fb = game.bridge.lock().ok().map(|b| b.feedback.clone()).unwrap_or_default();
                 let features = vec![
-                    ("Parallel chunk meshing", format!("{} worker threads - {:.2} ms avg per chunk", game.pool.threads, game.avg_mesh_ms)),
+                    ("Parallel chunk meshing", if game.pool.e_core_workers > 0 {
+                        format!("{} worker threads pinned to E-cores - {:.2} ms avg per chunk", game.pool.threads, game.avg_mesh_ms)
+                    } else if game.pool.pinned_workers > 0 {
+                        format!("{} worker threads pinned to dedicated cores - {:.2} ms avg per chunk", game.pool.threads, game.avg_mesh_ms)
+                    } else {
+                        format!("{} worker threads - {:.2} ms avg per chunk", game.pool.threads, game.avg_mesh_ms)
+                    }),
                     ("Hidden-face culling", format!("{} block faces removed at mesh time", game.last_culled_faces())),
                     ("Frustum + distance culling", format!("{} of {} stored chunks skipped this frame", fb.culled_chunks, fb.total_chunks)),
                     ("Baked ambient occlusion", "per-vertex smooth lighting, zero extra draw passes".into()),
