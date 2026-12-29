@@ -1,0 +1,649 @@
+# RustCraft
+
+**A native Rust client for Minecraft: Java Edition 1.21.1 (protocol 767) — a real client with the performance optimizer built into the engine.**
+
+RustCraft is a real Minecraft client, not a lookalike voxel game. It speaks the Minecraft Java Edition
+protocol, logs into real servers (offline-mode and online-mode), decodes their chunk and light packets,
+and renders the world with the official vanilla block models, textures, HUD sprites, sounds and item icons
+from your own Minecraft 1.21.1 installation. The rendering, networking, world storage, physics, audio and
+mesh pipeline are all native Rust (`wgpu` + `winit` + `cpal`), so the optimizations live inside the client
+rather than being bolted on after the fact.
+
+**Download:** grab the latest `RustCraft-Setup-<version>.exe` from [GitHub Releases](https://github.com/NASAModded/rustcraft/releases) and run it - per-user install, Start Menu and optional desktop shortcuts, an uninstaller, and built-in automatic updates. Source, releases and issue tracking live at [github.com/NASAModded/rustcraft](https://github.com/NASAModded/rustcraft).
+
+![HUD: boss bar, title, scoreboard, remote player and vanilla lighting](docs/hud.png)
+
+| Singleplayer world (vanilla worldgen, hand + held block) | First-person hand |
+| --- | --- |
+| ![Singleplayer world](docs/hand-block.png) | ![First-person hand](docs/hand.png) |
+
+| Singleplayer worlds menu | Microsoft sign-in (device code) |
+| --- | --- |
+| ![Singleplayer](docs/singleplayer.png) | ![Microsoft sign-in](docs/auth.png) |
+
+| Remote players (vanilla skins + name tags) | Server light at midnight (glowstone, lanterns, torches) |
+| --- | --- |
+| ![Remote player](docs/players.png) | ![Lighting](docs/lighting.png) |
+
+| Mobs, equipment & held items (iron-armored zombie with sword, skeleton archer, creeper, pig, cow, sheep, chicken) | Dropped items (block cubes + item sprites) |
+| --- | --- |
+| ![Mobs](docs/entities.png) | ![Dropped items](docs/items.png) |
+
+| Server resource pack applied live (test pack: red grass, blue dirt) | Particles (flames, smoke, hearts) from `level_particles` |
+| --- | --- |
+| ![Resource pack](docs/resource-pack.png) | ![Particles](docs/particles.png) |
+
+| Third-person camera (F5) with your armour and held item |
+| --- |
+| ![Third person](docs/third-person.png) |
+
+| Villagers, wandering trader, zombie villager, witch, illagers (composited outfits) | Horses (coat + markings), skeleton/zombie horses, donkey, mule, llamas |
+| --- | --- |
+| ![Villagers](docs/mobs-villagers.png) | ![Horses](docs/mobs-horses.png) |
+
+| Animals: sniffer, camel, polar bear, panda, armadillo, frog, goat, rabbit, parrot | Nether & deep dark: warden, ravager, hoglin, zoglin, strider, blaze, ghast |
+| --- | --- |
+| ![Animals](docs/mobs-animals.png) | ![Nether mobs](docs/mobs-nether.png) |
+
+| Metadata-driven variants: red/blue/sheared sheep, brown mooshroom, baby cow, sitting chestnut wolf, ashen/black wolves, sitting calico & black cats | Variants & poses: posed armor stand with arms, brown panda, small/large tropical fish, blue axolotl, warm/cold frogs, gold & killer rabbits, blue/grey parrots, sleeping fox |
+| --- | --- |
+| ![Mob variants](docs/mobs-variants.png) | ![Mob variants 2](docs/mobs-variants-2.png) |
+
+| Survival inventory & 2x2 crafting | Chest container |
+| --- | --- |
+| ![Survival inventory](docs/survival-inventory.png) | ![Chest](docs/chest.png) |
+
+---
+
+## What works
+
+### Real Minecraft networking
+- Server list ping (MOTD, player counts, latency, version, favicon) with background pings and a saved server list.
+- Login state: handshake, login start, optional AES-128/CFB8 encryption (RSA PKCS#1 v1.5 key exchange), zlib compression.
+- Configuration state: client information, brand payload, known-packs negotiation, registry data (world height /
+  min Y), keep-alive/ping, resource-pack push/pop collection, finish configuration.
+- Play state: keep-alive and ping answered automatically, chunk batch acknowledgements, position sync and teleport
+  confirmations, time, health/food/XP, abilities, game mode changes, respawn, disconnect reasons.
+- **Online-mode servers:** sign in with a Microsoft account from the main menu. RustCraft runs the standard OAuth 2.0
+  device-code flow (browser code -> Microsoft token -> Xbox Live -> XSTS -> Minecraft services -> profile), stores
+  the session in `account.json` under the data directory and uses it for `session/minecraft/join`. `RUSTCRAFT_ACCESS_TOKEN`
+  + `RUSTCRAFT_UUID` still work as an override. The device-code prompt and UI were verified live; completing the last
+  token exchange needs a Microsoft account that owns Minecraft: Java Edition.
+- **HUD data:** boss bars (`boss_event`, all actions, colours, notched overlays), scoreboard objectives and sidebar
+  (`scoreboard_objective` / `scoreboard_score` / `reset_score` / `display_objective`, with team prefixes/suffixes),
+  titles and subtitles with fade-in/stay/fade-out timing, action bar, tab-list header/footer, chat and system messages,
+  player list updates (name, latency, game mode, skin property), respawn and the death screen.
+- **World packets:** `level_chunk_with_light` paletted containers + sky/block light nibble arrays, `update_light`,
+  `block_update`, `section_blocks_update` (1.21.1 section packing), chunk unloads, chunk cache radius/center.
+- **Sound packets:** `sound` and `sound_entity` (holder-encoded sound events with positional attenuation), fed to the
+  audio engine.
+- **Entity packets:** `add_entity` (including spawn data for falling blocks, boats, ...), `add_experience_orb`,
+  `remove_entities`, `teleport_entity`, relative move/rotate packets, `entity_head_rotation`, `set_entity_motion`,
+  `set_entity_data` (flags, item stacks, villager data, variant registries, poses, slime sizes, sheep wool, shulker
+  peek/colour, armor-stand rotations, health, ...), `set_equipment` (all six slots), `entity_animation`, `entity_event`
+  (1.21.1 layout: int entity id + event byte — hurt/death plus every status event queued for the animation state
+  machines), `set_passengers` (vehicle/passenger lists for riding poses, saddle straps and camel reins),
+  `hurt_animation`, `take_item_entity`, `level_particles`, `level_event` (block-break particles, jukebox play/stop
+  for the parrot PARTY dance), game events (rain/thunder gradient), player info/skins.
+- **Server resource packs (configuration and play state):** packs are downloaded in the background, SHA-1 verified,
+  cached under `<data dir>/resourcepacks/<sha1>.zip`, and layered over the client jar (later packs win): blockstates,
+  block models, textures (re-stitched into the atlas and hot-swapped on the GPU), language strings, item icons and
+  entity textures are rebuilt while chunks are re-meshed; `resource_pack_pop` removes the newest pack and restores the
+  remaining ones. The protocol status replies are sent at the right times (accepted, then loaded / failed).
+- Serverbound play: movement (position / rotation / both, with the vanilla south-zero yaw convention), keep-alive, signed-less
+  chat and slash commands, arm swing, block breaking (start / abort / stop with sequences), block interaction
+  (`use_item_on` for placing and for opening chests/doors/buttons), entity interaction (`interact`: attack and
+  right-click), held-slot changes, creative-slot updates, container clicks and closes, respawn (`client_command`).
+
+### Vanilla-faithful rendering
+- `wgpu` renderer running inside an egui paint callback: sky, terrain, cutout, player and water passes render to an
+  offscreen linear-HDR (`Rgba16Float`) target at the selected dynamic resolution, then blit and sharpen into the
+  swapchain under a native-resolution HUD. With **Advanced Lighting** enabled the blit also composites bloom and
+  applies tonemapping and a 2048² sun shadow map is rendered before the scene; with it off the blit is a straight
+  sharpen/pass-through, the optional bloom and shadow passes are never encoded and the shadow texture stays unused.
+- **Water:** the water surface is no longer mostly see-through: a deep blue-green body tint with high baseline
+  opacity (82% default, 87% with Advanced Lighting) and a stronger Fresnel sky reflection, layered scrolling wave
+  normals (four analytic swells for richer ripples), sun glitter highlights and the vanilla `water_still` texture on
+  the surface. `Animated water surfacing` in Graphics & HUD toggles the wave motion.
+- **Clouds:** fast procedural clouds (a single rotated 5-octave gradient-noise lookup per sky pixel) are on by
+  default; the `Clouds` checkbox hides them. **Realistic volumetric clouds** is an optional toggle, **off by
+  default**: it ray-marches a 96-block cumulus slab in 34 steps against a tileable 64³ Perlin-Worley 3D noise
+  volume that is precomputed once (lazily, only when first enabled). A 2.5D height field gives the clouds flat bases
+  and billowing towers with fractal edge erosion from a second higher-frequency lookup; each march step takes two
+  density probes toward the sun (local puffs + large-scale body shadow) for self-shadowing with a multiple-scattering
+  term, bright sunlit tops, cool dark bases, silver lining toward the sun, sunset tinting, distance aerial
+  perspective and early ray termination. When the toggle is off the shader takes the fast path and the 3D texture is
+  never generated.
+- **Advanced lighting (optional, off by default):** a separate HDR lighting path selected in Graphics & HUD:
+  **2048² `Depth32Float` sun shadow map** rendered each frame from the sun's point of view in a depth-only pass
+  (alpha-tested cutout foliage casts shadows; only chunks near the view position are drawn; disabled at night), sampled
+  with 3×3 percentage-closer filtering in the block, cutout, water, player and entity shaders with a soft border fade.
+  Sunlight dominates open surfaces while a dim hemisphere sky/ground fill keeps cast shadows clearly readable; golden
+  hour adds a warm twilight fill, warm block light follows a physically-inspired curve for torches/glowstone/lava,
+  sun diffuse is soft-wrapped, and the HUD shows HDR emissive blocks, a layered HDR sun disc + halo with sunset azimuth
+  glow and a pale moon/starfield, sun-tinted fog/aerial perspective, a richer animated water shader (deep blue-green
+  body, Fresnel sky reflection, 4-swell wave normals, HDR shadowed sun glitter), a quarter-resolution bright-pass +
+  separable Gaussian bloom chain (only encoded when enabled), and a luminance-preserving filmic shoulder tonemap with
+  saturation/contrast grading and a subtle vignette in the blit. The default path keeps the original look and cost.
+- **Real server lighting:** sky-light and block-light nibble arrays from chunk and light-update packets are decoded for
+  every section, sampled per vertex with smooth lighting + ambient occlusion, and shaded with a sky curve plus warm
+  block light (torches, lanterns, glowstone, lava) in the fragment shader. Dark caves and moonlit nights fall out of
+  the same data; live light updates re-mesh the affected chunk and its neighbours.
+- **Remote players:** vanilla 64x64 skin layout (wide and slim arms, legacy 64x32 padded, HD skins resampled), head
+  and body rotation, limb swing driven by movement, sneaking lean, overlay layers, per-entity light, frustum and
+  distance culling, and floating name tags. Skins come from the `textures` profile property on servers that send one
+  (fetched asynchronously and cached by the renderer); otherwise the vanilla Steve/Alex defaults from the client jar are used.
+- Reads the official 1.21.1 client jar directly at runtime:
+  - blockstate JSON (`variants` + `multipart` with property conditions),
+  - block model JSON with parent inheritance, texture variables, elements, face UVs/rotations, element rotations,
+  - 1015 block/entity textures stitched into a 2048x2048 mipmapped atlas (32x32 tiles with padding; first frame of
+    animated textures), biome-style tinting for grass/foliage/water,
+  - vanilla HUD sprites (hotbar, selection frame, crosshair, hearts, food, XP bar, hotbar offhand) and isometric cube icons,
+  - **chest rendering:** single, trapped and ender chests are built from the vanilla block-entity chest texture
+    (body, lid, latch) and oriented from the block state's `facing` property instead of falling back to a missing texture.
+- **Entities (exact vanilla 1.21.1 models):** every living mob type in the 1.21.1 registry (plus armour stands
+  and the zombie giant) is rendered with the **actual vanilla model geometry**: the full `EntityModels` part trees
+  (named parts, pivots, rest rotations, every cuboid, per-face UVs, overlay layers) were extracted from the 1.21.1
+  client model definitions and are replayed through a `ModelPart`-compatible transform hierarchy
+  (`render/vmodel.rs`), with vanilla renderer scales (cat 0.8, husk 1.0625, polar bear 1.2, wither 2.0, giant 6.0,
+  elder guardian 2.35, ...) and textures uploaded at their native resolutions. The same scenes were compared
+  side-by-side against the vanilla 1.21.1 client to confirm the geometry matches 1:1.
+  - **Coverage:** humanoids, villagers & illagers (composited biome-type clothing + profession outfits from villager
+    data), farm animals & pets, horses/donkeys/mules/llamas/camels, birds, arthropods, slimes, guardians, shulkers,
+    ocean life, nether mobs, ravager, warden, wither, ender dragon, and vehicles (all 7 minecart types, 9 boats and 9
+    chest boats with per-wood textures resolved from entity metadata).
+  - **Keyframe animations imported from Minecraft 1.21.1:** the vanilla `*.Animations` definitions (37 animations,
+    2013 keyframes) are packed into `vanilla_anims.bin` and evaluated by a generic `AnimationHelper` implementation
+    (`render/vanim.rs`): linear and Catmull-Rom cubic keyframe interpolation, looping, hold-last-frame, additive on
+    top of the reset rest pose, driven by per-entity `AnimationState` timers that mirror the vanilla triggers
+    (tracked pose/state metadata, `entity_event` attack/sonic-boom/ear-twitch/peek statuses, movement-driven
+    `animateMovement` blending). Covered mobs: **breeze** (shooting, inhaling, sliding + recover, with the
+    procedural wind/head/rod motion), **armadillo** (rolling, scared + peeking, unrolling, rolled-up cube
+    visibility, movement-blended idle), **bat** (roosting / flying), **camel** (walk, sit/stand transitions,
+    sitting, dashing, idle), **frog** (croaking, tongue, long jump, walking/swimming, idling in water),
+    **sniffer** (scenting, sniffing, searching, digging, rising, feeling happy, baby growth) and **warden**
+    (emerging, digging, roaring, sniffing, attacking, charging sonic boom, ear-twitch tendrils).
+  - **Other animation & pose work (ported from the vanilla `setAngles` / `animateModel` code):** biped arm/leg swing,
+    hand-swing, head look and held-item arm poses (zombie melee, skeleton bow-and-arrow, illager melee / spellcasting
+    / bow / crossbow hold & charge / celebrating, piglin crossbow charge, left-handed support), quadruped gait,
+    wolf tail pitch / begging / sitting, fox/cat/ocelot poses with cat sleep, tail-curl and head-down blends, rabbit
+    ears, chicken wing flaps, allay dancing, spinning and item raising, vex charging, spider/cave-spider leg cycles,
+    curving silverfish & endermite segments, orbiting blaze rods, swaying ghast tentacles, guardian tail/spikes,
+    shulker peek and wall/ceiling mounting, hoglin/zoglin ears & gait, strider bristles, warden limb sway & tendrils,
+    squid tilt/roll/tentacle thrust cycle, creeper fuse swell, full armour-stand poses (including the hit shake), and
+    the vanilla `AnimalModel` **baby transform** (head and body groups scaled and offset per model exactly as in
+    1.21.1, including camel 0.45/29.35 and armadillo 0.6/16.02).
+  - **Remaining special renderers & poses (all ported from the 1.21.1 sources):**
+    - **Ender Dragon:** the vanilla `EnderDragonRenderer` + `DragonEntityModel` — root transform driven by the
+      circular 64-tick segment history, 5-segment neck and 12-segment tail chains re-emitted per segment, head/jaw,
+      body roll + wing-beat bob, flapping wings and legs, plus the separate eye-texture layer.
+    - **Wither:** spawn-invulnerability scale and flickering `wither_invulnerable` texture, left/right side heads
+      that track their server-assigned targets with vanilla yaw/pitch smoothing, ribcage/tail idle sway, and the
+      scrolling energy-swirl armour overlay below half health.
+    - **Iron golem:** attack / look-at-villager arm animations, walk sway (`setupTransforms`), and the
+      low/medium/high crackiness overlays chosen from the synced health.
+    - **Ravager:** attack lunge/jaw, stun wobble and roar jaw animations from entity events.
+    - **Horse family:** grazing, angry, eating-mouth and tail-wag animation progress, baby leg variants, saddle
+      straps shown only with a rider, and chests on donkeys/mules/llamas; camel reins with passengers and the dash
+      head-pitch.
+    - **Sheep** grazing neck/head cycle, **snow golem** pumpkin head (a 0.625-scaled carved-pumpkin block with a
+      composited carved/side/top texture attached to the head, removed by shearing), **panda** worried-gene sitting
+      + thunderstorm sky-gazing (with the product-gene coat selection), **axolotl** playing-dead and water/land/air
+      swim and walk cycles with gill/tail motion, **parrot** jukebox PARTY dance (driven by jukebox play/stop level
+      events), **salmon/tropical fish/pufferfish** renderer transforms, the **breeze** eye layer, **boat/chest-boat**
+      paddling, and the **riding pose** (player legs/arms) with passenger flags.
+  - **Feature layers & states:** tinted cat/wolf collars (dye colour from metadata), charged-creeper energy-swirl
+    overlay, wither armour overlay (scrolling energy swirl), iron-golem crackiness, snow-golem pumpkin head, horse
+    armor & saddles, pig/strider saddles, wolf armor, llama/trader-llama carpets, sitting/sleeping animals, resting
+    bats, panda genes, shulker peek, and equipment/pose metadata on all humanoids.
+  - **Metadata-driven variants:** cats (11 coats), wolves (9 variants + tame/angry textures), horses (6 coats x 4
+    markings composited), parrots (5), rabbits (8 incl. killer rabbit), axolotls (5), frogs (3), pandas (7 genes),
+    tropical fish (small/large bodies, base/pattern dyes and indexed pattern overlay composited), mooshroom
+    (red/brown), fox (red/snow + sleeping texture), shulker (16 colours + peek), sheep (16 dyed wool colours on the
+    `sheep#fur` layer + sheared state), strider (cold variant), pufferfish (3 puff models), slime/magma-cube size,
+    goat horn flags, baby scaling, and the breeze's split base body + wind-shell overlay.
+  - **Equipment:** the real vanilla armour layer models (`<mob>#outer_armor` / `#inner_armor`) render per equipped
+    slot with the native `models/armor/*_layer_1/2.png` textures on every humanoid mob that supports armour (zombies,
+    skeletons, piglins, zombie villagers, armour stands, ...); remote players and your own third-person body use the
+    same armor textures. Main-hand **and off-hand** items (swords, bows, shields, blocks, ...) are drawn at the
+    entity's hands.
+  - **Other entities:** falling blocks and primed TNT render as textured block cubes from the block atlas; dropped
+    items, projectiles and experience orbs are billboards/spinning items. Dropped item entities run the vanilla
+    client-side `ItemEntity` simulation (0.04/tick gravity, water/lava buoyancy, AABB collision against blocks,
+    ground friction/slipperiness, 0.98 drag) and snap to the server's occasional position/velocity syncs (item
+    entities are only tracked every 20 ticks), so tossing items arcs and settles smoothly instead of jumping.
+- **Frame-rate independent motion (smoothness):** simulation runs on a 20 Hz tick accumulator while rendering
+  interpolates between ticks, so motion stays smooth at any frame rate (60 / 144 / uncapped):
+  - the local player's camera position, eye, third-person body and obstruction raycast interpolate between the
+    previous and current tick using the tick fraction (`tick_alpha`), so walking, jumping and flying no longer step
+    at 20 Hz;
+  - tracked entities and remote players use vanilla-style tracking interpolation (`bodyTrackingIncrements` /
+    `headTrackingIncrements`): server move/rotate/head packets update targets, each tick advances 1/3 of the
+    remaining distance/yaw/pitch toward them (1 step for other non-living entities like arrows/projectiles), and
+    rendering lerps previous → current tick for position, yaw, pitch and head yaw; dropped items are simulated
+    locally each tick instead (see Other entities above);
+  - item/projectile/orb/falling-block/TNT positions, held-item hand anchors, entity name tags, crosshair entity
+    rays and block-target rays all use the same interpolated transforms, and `PlayerPositionLook`-style correction
+    packets shift or snap the interpolation start exactly like vanilla.
+- **Combat feedback:** hurt flash (red tint), death tilt, swing animation, per-entity light, culling, and a
+    crosshair entity raycast that sends attack / interact packets.
+- **Particles:** `level_particles` (flame, smoke, hearts, crits, dust with colours, block texture fragments, ...) and
+    block-break events spawn a client-side particle system rendered into the same world-item batch.
+- **First-person hand & camera (vanilla `HeldItemRenderer`):** the empty main hand renders the Steve right arm
+  + sleeve from the vanilla `PlayerEntityModel` pivot/cuboid/UV layout through the exact
+  `renderArmHoldingItem` chain (arm-origin rotations, swing and equip offsets). Held block items are drawn as the
+  block model cube with the `block/block.json` first-person display transform; other items are drawn as the
+  `item/generated` / `item/handheld` / `item/handheld_rod` model quad with the exact vanilla first-person display
+  transforms (translation ×1/16, rotationXYZ, scale, −0.5 centring), including the mirrored offhand transforms.
+  Both hands use the vanilla equip dip (0.4/tick, displayed stack switches below 0.1) on slot changes and offhand
+  swaps, the `applySwingOffset` swing animation on attack/use/drop, the vanilla fixed 70° hand projection (compensated
+  when the world FOV / sprint FOV boost differs), and view-space coordinates lit by the light at the player's eye.
+  Walk bobbing uses the vanilla `bobView` formula (`horizontalSpeed` / `strideDistance` accumulators applied to
+  both the world camera and the hand). **`F5` cycles the camera**: first person → third person behind (with
+  obstruction pull-in) → third person in front; in third person your own body, armour, main-hand and offhand items
+  are rendered with the same system as remote players.
+- Baked ambient occlusion, hidden-face culling, translucent water with wave normals, Fresnel reflection and sun
+  glitter, underwater flag, procedural sky with HDR sun/moon, stars, drifting fast or optional Perlin-Worley
+  volumetric clouds, sun-tinted fog, emissive blocks, foliage lighting and the optional HDR/shadow-map/bloom/filmic
+  post-processing path (Graphics & HUD → Advanced Lighting).
+
+### Singleplayer worlds
+- The main menu has a **SINGLEPLAYER** tab: create a world (name, optional seed, Survival or Creative), play, or delete it.
+  Worlds are stored under `<data dir>/saves/<slug>/` with `world.json` metadata next to the vanilla world folder.
+- Playing a world starts the official vanilla 1.21.1 server jar locally on `127.0.0.1` on a free port with that world
+  folder and joins it through the normal protocol — the same idea as the vanilla client's integrated server, without
+  bundling any Mojang code. The server jar (~50 MB) is downloaded once from Mojang's public version manifest and cached
+  in `<data dir>/versions/1.21.1/server.jar`; a **Java 21 runtime** is required and checked before launch.
+- The game shows live launch progress (checking Java, downloading, starting the server, loading the world) and connects
+  automatically when the server answers. Leaving the world (Disconnect, closing the window) saves and stops the local
+  server cleanly; if RustCraft was killed, the next launch reaps the stale server process from `server.pid`.
+- Because the world runs on the real vanilla server you get vanilla world generation, mobs, block updates, redstone,
+  loot, weather, the Nether and the End. `--world <NAME>` opens or creates a world directly from the command line.
+
+### Gameplay
+- First-person movement with collision, sneaking, swimming, jumping, **ladder/vine climbing** and creative
+  flight (double-tap Space when the server allows it).
+- **Sprinting** follows the vanilla `ClientPlayerEntity` state machine: start by holding Left Ctrl while moving
+  forward or by double-tapping `W` within 7 ticks; stop on releasing forward, sneaking, flying, entering water,
+  hitting a wall or low hunger. Sprinting uses the 1.3× ground speed and sprint-jump boost, widens the FOV to 1.15×
+  (smoothed, 0.5/tick like `GameRenderer.updateFovMultiplier`), spawns block-dust sprint particles at the feet and
+  syncs `START_SPRINTING` / `STOP_SPRINTING` (and sneak press/release) via `player_command` packets.
+- **Offhand & dropping items:** `F` swaps the selected hotbar item with the offhand (`player_action`
+  `SWAP_ITEM_WITH_OFFHAND`); the offhand item renders in the first-person left hand and in third person, and an
+  empty main hand uses the offhand for block placement / entity interaction (`use_item_on`/`interact`/`swing` hand
+  id 1). `Q` drops one item and `Ctrl+Q` the whole stack from the selected slot (`player_action`
+  `DROP_ITEM`/`DROP_ALL_ITEMS`) with the vanilla hand swing; the hotbar updates optimistically in survival, while
+  creative drops restore the creative slot so stacks are not consumed. In the inventory/container screens `Q` /
+  `Ctrl+Q` drop from the hovered slot and `F` swaps it with the offhand (`click_slot` THROW / SWAP 40).
+- Voxel DDA raycasting with block outline and target tooltip; hold-to-break with per-block hardness timing;
+  right-click placement (with player-overlap and replacement checks) and interaction with block entities. While a
+  block is being broken the hand keeps swinging in the vanilla 6-tick mining loop (`swingHand` restarts at the
+  half-way point until the block breaks).
+- **Client-side lighting updates:** block edits (`block_update` / `section_blocks_update`) re-light the affected
+  area locally with a sky + block light flood-fill engine over the chunk nibble arrays (using each block's
+  `filterLight` opacity and `emitLight` luminance, supporting direct-sky columns, light removal and re-propagation
+  across loaded chunks, exactly like the vanilla client's own light engine) and remesh every chunk whose light or
+  blocks changed plus its neighbours. This means breaking or placing blocks immediately lights revealed faces,
+  opens sun shafts, creates shadows and propagates torches/glowstone; `light_update` packets from the server (which
+  vanilla only sends for chunks at the view-distance edge) are still applied on top as authoritative corrections.
+- **Entity combat & interaction:** the crosshair ray also tests entity bounding boxes; left-click attacks the targeted
+  mob/player (`interact` action 1, with a swing animation and attack cadence) and right-click interacts (`interact`
+  action 0); block targeting is skipped while an entity is closer than the block.
+- **Inventory & containers:** a full survival inventory screen (armour, offhand, 2x2 crafting grid with output slot,
+  9x3 main inventory, hotbar) and generic server-container screens (chest, barrel, shulker box, hopper, dispenser, etc.
+  sized from the server's slot count). Item icons, stack counts, hover names and the carried stack follow the cursor.
+  Left-click picks/places/swaps, right-click splits, Shift-click quick-moves, number keys swap with the hotbar,
+  `F` swaps the hovered slot with the offhand, `Q` / `Ctrl+Q` throw one / the whole stack from the hovered slot, and
+  the carried-stack button drops the cursor stack. Creative mode keeps its searchable item palette when no
+  container is open; creative hotbar slots and the offhand stay in sync through the server's window-0 slot updates.
+- Death screen with working Respawn / Disconnect, freeing the cursor while dead and re-capturing it on respawn.
+- Chat and commands (`T` or `/`), chat history overlay, full chat screen, autocomplete-free but functional command entry.
+- Hotbar, health/food/XP HUD, item name toast, target name, break progress, player list (`Tab`), F1 key help.
+
+### Sound effects
+- Vanilla sound events are resolved through the official 1.21.1 sound-event registry (embedded, generated from the
+  data generator's `registries.json`) and `sounds.json` + OGG Vorbis clips downloaded on demand from Mojang's asset
+  index/CDN and cached under the data directory.
+- Playback is decoded in-process with `lewton` and mixed on a `cpal` output stream (dedicated loader + mixer threads),
+  with distance attenuation, master volume in `Graphics & HUD` and variant/weight selection, including `type: event`
+  redirects.
+- If the sound files cannot be fetched (offline, or the asset CDN is unreachable), RustCraft falls back to a small
+  procedural synthesizer for common events (block break/place/step, clicks, hurt, pickups/level-up, explosions, water,
+  eating...) so the game is never silent. Music is not implemented.
+
+### The built-in optimizer
+RustCraft's optimizer is not a wrapper around another launcher — every feature is part of its own engine:
+
+| Optimization | What it does |
+| --- | --- |
+| **Parallel chunk meshing** | A worker pool (default: cores − 1, clamped to 4–8 threads) bakes chunk meshes off the game thread from immutable `Arc<Chunk>` snapshots. Stale jobs are version-checked and dropped. |
+| **Hidden-face culling** | Only block faces exposed to air/transparent neighbours become quads. Emissive blocks and same-block glass/leaves/water/ice neighbours use explicit rules. |
+| **Baked ambient occlusion + smooth light** | Per-vertex AO and smooth sky/block light are computed once at mesh time and packed into the vertex stream (no extra lighting pass). |
+| **Frustum + distance culling** | Each frame, chunk AABBs are tested against the six frustum planes and the effective render distance; skipped chunks are reported live. Players are culled the same way. |
+| **Time-sliced GPU uploads** | Finished meshes go through an upload queue with a budget of 5 uploads/frame (2/frame when the frame budget is already strained). |
+| **Dynamic resolution scaling** | Engine-native render-scale adjustment (0.50×–1.00×) targeting a configurable FPS goal, followed by a contrast-adaptive sharpening blit. HUD stays native. |
+| **Adaptive render distance** | In Performance mode, sustained frame overruns trim the visible chunk radius (with recovery hysteresis) without touching the server. |
+| **Cloud modes** | Fast clouds cost one rotated 5-octave gradient-noise lookup per sky pixel (a single shader branch skips them entirely when clouds are off); Realistic Clouds lazily builds a 64³ Perlin-Worley noise volume once, marches 34 steps through the cloud slab with two-probe self-shadowing, early termination and can be disabled for zero cost. |
+| **Optional HDR pipeline** | The scene target is linear `Rgba16Float`. Default mode blits with only a sharpen pass; Advanced Lighting adds a 2048² depth-only sun shadow pass (nearby chunks only, disabled below ~2° sun elevation), 5 quarter-resolution bloom passes and a tonemap/grade in the blit. Both optional features default to off. |
+| **Optimizer modes** | Quality, Balanced and Performance presets on the main menu and in-game. |
+| **Live telemetry** | FPS, average/p99 frame time, mesh timings, per-frame visible/culled chunks, draw calls, triangle split (opaque/cutout/water/players), GPU mesh memory and an optimizer action log. |
+
+Measured locally while developing (RTX 3060, Ryzen 5 5600, Windows 11, 1280×800 window, render distance 10, vanilla
+1.21.1 server): ~180 FPS average, ~5.6 ms frame time, 300+ stored chunks, 100–130 visible chunks per frame, 6–8
+worker threads. These numbers are scene- and hardware-dependent; the F3 overlay and Performance panel report live
+values on your machine.
+
+---
+
+## Quick start (Windows)
+
+```powershell
+# 1. Fetch the official Minecraft 1.21.1 client jar (or reuse a Fabric Loom cache copy).
+#    RustCraft contains no Mojang assets; it reads them from this jar at runtime.
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+
+# 2. Build and run with the built-in asset discovery (Release build strongly recommended).
+cargo run --release
+```
+
+`scripts/setup.ps1` first looks for
+`%USERPROFILE%\.gradle\caches\fabric-loom\1.21.1\minecraft-client.jar`; if absent it downloads version 1.21.1's
+client jar from Mojang's public version manifest and verifies its SHA-1. You can also pass `--client-jar <path>`
+or set `RUSTCRAFT_MC_JAR`. RustCraft never redistributes Mojang assets or code. You still need your own copy of
+Minecraft for any server that requires a legitimate account.
+
+On Linux/macOS, build the same crate and point `--client-jar` at a 1.21.1 client jar. (Development and testing so
+far were done on Windows.)
+
+### Connecting
+
+- The server list opens first. **Local Test Server** (`127.0.0.1:25565`) and **Hypixel** are pre-filled; add,
+  delete, double-click or use Direct Connect.
+- Launch straight into a server with `cargo run --release -- --connect 127.0.0.1:25565 --username RustCraft`.
+- **Singleplayer:** open the **SINGLEPLAYER** tab, create a world and press **Create & Play** (or click **Play** on an
+  existing one), or run `cargo run --release -- --world "My World"`. Requires Java 21 on `PATH`; the vanilla server jar
+  is downloaded on first use. You can also start an offline-mode server yourself and connect with `--connect`.
+- **Online-mode servers:** click **Sign in with Microsoft** in the Play panel, open `https://www.microsoft.com/link`
+  and enter the one-time code shown in RustCraft. After approval the account name replaces the username and the session
+  token is used for future joins (saved in `account.json`; tokens last about a day, sign in again when expired).
+  `RUSTCRAFT_ACCESS_TOKEN` (Minecraft session access token) + `RUSTCRAFT_UUID` (32 hex characters) override the signed-in
+  account when both are set.
+- Offline-mode servers need no account; the username is sent as-is.
+- The **Hypixel** entry can be pinged; joining it needs a valid online-mode account.
+
+### Installer & auto-updates
+
+- **Installer:** `RustCraft-Setup-<version>.exe` is built with Inno Setup from `installer/rustcraft.iss`. It installs
+  per-user into `%LOCALAPPDATA%\Programs\RustCraft` (no admin prompt), creates a Start Menu shortcut and an optional
+  desktop shortcut, registers an uninstaller in Windows Settings → Apps, and bundles `RustCraft.exe`, `README.txt`,
+  `RustCraft.ico` and `scripts\setup.ps1`. Settings, worlds, accounts and resource packs stay in the data folder
+  (`%APPDATA%\RustCraft\RustCraft\data` by default) and are never touched by updates. Vanilla assets are still not
+  redistributed: RustCraft finds your own Minecraft 1.21.1 client jar automatically
+  (`%APPDATA%\.minecraft\versions\1.21.1\1.21.1.jar` etc.) or you run the bundled `scripts\setup.ps1` / pass
+  `--client-jar <path>`.
+- **Auto-updates:** on startup RustCraft checks the latest release at
+  `https://api.github.com/repos/NASAModded/rustcraft/releases/latest` on a background thread (15 s timeout, never
+  blocks the game). When a newer version exists the main menu shows an update banner (**Install now** / **What's new**
+  / **Later**) and the optimizer panel shows a compact **Updates** row with **Install**; the pause menu's **About**
+  tab has the full update card with release notes, a manual **Check for updates** button and the "Automatically check
+  for updates on startup" switch (on by default, saved as `auto_update` in `settings.json`). **Install now**
+  downloads `RustCraft-Setup-<version>.exe` to `%TEMP%\RustCraft-Update` with a progress bar, verifies the size and
+  PE header, saves settings, stops the local vanilla server, launches the installer silently
+  (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS`) after a short delay and exits; the installer
+  upgrades the per-user install and starts the new version again. Only HTTPS URLs (plus loopback HTTP for the test
+  override) are accepted.
+- **Update flags / env:** `--no-update` skips the startup check, `--check-update` prints whether a newer release is
+  available and exits, and `--update-feed <URL>` (or `RUSTCRAFT_UPDATE_FEED`) points the checker at another release
+  JSON feed for testing; `RUSTCRAFT_UPDATE_DRY_RUN=1` downloads the installer without launching it.
+- **Environment variables:** `RUSTCRAFT_MC_JAR`, `RUSTCRAFT_USERNAME`, `RUSTCRAFT_DATA_DIR`,
+  `RUSTCRAFT_ACCESS_TOKEN` and `RUSTCRAFT_UUID` are used; the legacy `FERRITE_*` names are still read as fallbacks.
+- **Publishing a release:** bump `version` in `Cargo.toml`, run `cargo build --release`, copy
+  `target\release\rustcraft.exe` to `dist\RustCraft.exe`, run
+  `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1` (writes
+  `dist\RustCraft-Setup-<version>.exe` and `dist\SHA256SUMS.txt`), tag `v<version>`, and publish a GitHub Release
+  with the installer, portable exe and `SHA256SUMS.txt` attached. The updater always reads the newest
+  non-prerelease release and picks the `RustCraft-Setup*.exe` asset.
+
+Useful flags: `--world <name>` (open or create a singleplayer world), `--ping host:port`, `--probe host:port`,
+`--probe-game host:port`, `--assets-test`, `--debug`, `--perf`, `--open-perf`, `--data-dir <dir>`,
+`--width <px> --height <px>`, `--quit-after <seconds>`, `--check-update`, `--no-update`,
+`--update-feed <url>`. Run `rustcraft --help` for details.
+
+---
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| `W A S D` | Move |
+| `Space` | Jump / swim up / climb ladder; **double-tap** to toggle creative flight |
+| `Left Shift` | Sneak / fly down / climb down |
+| `Left Ctrl` | Sprint (hold while moving forward; double-tap `W` also starts sprinting) |
+| `F` | Swap the selected hotbar item with the offhand (in the inventory: swap the hovered slot) |
+| `Q` | Drop one item from the selected slot (in the inventory: from the hovered slot) |
+| `Ctrl+Q` | Drop the whole selected stack (in the inventory: the hovered stack) |
+| `F5` | Cycle camera: first person → third person (behind) → third person (front) |
+| Left mouse | Attack targeted entity, or break the targeted block (hold to repeat); pick up / place / swap items in the inventory |
+| Right mouse | Interact with targeted entity or block (chests, doors…), or place the selected block (offhand when the main hand is empty); split stacks in the inventory |
+| `Shift` + click | Quick-move a stack between container and inventory |
+| `1`–`9` / mouse wheel | Select hotbar slot; while hovering an inventory slot: swap with that hotbar slot |
+| `E` | Open/close inventory, crafting or the active container; `Esc` also closes containers |
+| `T` or `/` | Open chat / command input |
+| `Enter` | Send chat or command |
+| `Tab` (hold) | Player list |
+| `F3` | Detailed optimizer + debug overlay |
+| `F1` | Key hints overlay |
+| `Esc` | Pause / release mouse / close overlays; opens the Performance panel |
+
+---
+
+## Architecture
+
+```
+src/
+  main.rs              CLI, jar discovery, diagnostics (--ping/--probe/--probe-game/--assets-test)
+  app.rs               winit ApplicationHandler, pointer capture, input, egui/wgpu frame loop
+  audio.rs             sound event table, asset-index/CDN download, Vorbis decode, mixer, synth fallback
+  ui.rs                server list, Microsoft sign-in modal, HUD, boss bars, scoreboard, titles, chat,
+                       survival/creative inventory, containers, pause/options, About & updates tab
+  update.rs            GitHub Releases update checker, installer download with progress, silent-install launcher, --check-update
+  game.rs              protocol play-state handling, world/GPU queue, physics, entities/equipment/particles,
+                       resource-pack pipeline, remote players, skins, scoreboard/titles/boss bars, sounds, raycast,
+                       combat/actions, camera modes, chat
+  local.rs             singleplayer worlds: world list/metadata, server jar download, local server process
+  perf.rs              settings, optimizer modes, frame-time stats, adaptive resolution / render distance
+  math.rs              column-major matrix/vector math, camera, frustum planes + AABB tests
+  nbt.rs               network NBT reader/skipper + chat component flattening / translation handling
+  mc/
+    proto.rs           varint/varlong/string/UUID/position readers + writer
+    ids.rs             official 1.21.1 packet IDs (from the vanilla data generator report)
+    crypto.rs          AES-128-CFB8 streaming cipher, DER RSA PKCS#1 v1.5, Mojang server hash + session join
+    auth.rs            Microsoft OAuth 2.0 device-code flow -> Xbox Live -> XSTS -> Minecraft profile
+    status.rs          server list ping
+    client.rs          login/config/play state machine, framing, compression, encryption, play reader/writer
+    slot.rs            1.21.1 ItemStack + data-component patch parser (inventory sync)
+  world/
+    registry.rs        embedded official block-state/item registry (26,684 states, 1,333 items, 1,060 blocks)
+    assets.rs          client-jar resource loader, texture atlas, blockstate/model baker, chest geometry, iso icons
+    chunk.rs           chunk storage + paletted-container decoder + light + section block updates
+    mesh.rs            hidden-face culling, AO, smooth light, quad emission, 28-byte vertex format
+    mesher.rs          background mesh worker pool
+  render/
+    mod.rs             shared render bridge, settings, feedback, sky/time-of-day palette
+    renderer.rs        HDR offscreen scene target, 2048² sun shadow map + depth pass, bloom chain, pipelines, skins/armor/overlay layers, mobs, dropped/held items, hand, GPU chunk cache, 3D cloud noise, atlas hot-swap, blit
+    player.rs          first-person arm, player mesh builder (skin UVs, slim/wide arms, armor layers), mob mesh/armor wiring, held item cubes
+    vmodel.rs          packed vanilla entity model data (vanilla_models.bin) + ModelPart-compatible transform hierarchy renderer + baby transforms
+    poses.rs           per-mob pose/animation rules ported from vanilla setAngles/animateModel, keyframe state wiring, variant layer selection, AnimalModel baby specs
+    vanim.rs           vanilla keyframe animation data (vanilla_anims.bin) + AnimationHelper-compatible evaluator (linear/Catmull-Rom cubic)
+    entities.rs        dropped/held item meshes, mob definition table (101 vanilla layers, textures, scales, armor prefixes), armor ids
+    particles.rs       procedural particle sprites + block-fragment billboards
+    shader.wgsl        sky (fast Perlin clouds + optional Perlin-Worley volumetric ray-march), HDR sun/moon, PCF sun-shadow lookup, block shading (default + advanced HDR path), cutout/item atlas, water (waves/Fresnel/shadows), player shader
+    shadow.wgsl        sun shadow map depth-only pass (opaque + alpha-tested cutout chunks)
+    blit.wgsl          fullscreen sharpen/upscale blit, bloom composite, filmic shoulder tonemap + grade
+    post.wgsl          quarter-resolution bloom bright-pass extract + separable Gaussian blur passes
+resources/
+  registry.json        generated block-state table, block metadata and item IDs for 1.21.1
+  sound_events.json    official 1.21.1 sound-event registry id -> name table
+  entity_types.json    official 1.21.1 entity-type registry id -> name table
+  particle_types.json  official 1.21.1 particle-type registry id -> name table
+scripts/setup.ps1      fetch/verify the user's 1.21.1 client jar (no Mojang assets bundled)
+scripts/build_installer.ps1  builds the Inno Setup installer + SHA256SUMS.txt into dist/
+scripts/pack_vanilla_models.js  packs the vanilla entity model dump into src/render/vanilla_models.bin
+installer/rustcraft.iss  Inno Setup script (per-user install, shortcuts, uninstaller)
+installer/icon.ico     RustCraft app/shortcut/installer icon
+docs/                  screenshots used in this README
+```
+
+Block states, block metadata and item IDs in `resources/registry.json`, and the sound-event table in
+`resources/sound_events.json`, were generated from the official 1.21.1 data generator reports (`blocks.json`,
+`registries.json`, `packets.json`) and public Minecraft data metadata for hardness/bounding boxes. The entity model
+geometry in `src/render/vanilla_models.bin` (part pivots, rotations, cuboid quads and UVs) was extracted from the
+1.21.1 client's own entity model definitions so mobs match vanilla 1:1; it contains geometry/UV data only. All textures,
+block model JSON, language strings and HUD sprites are read from the user-supplied client jar at runtime; sounds are
+fetched from Mojang's asset CDN on demand.
+
+---
+
+## Toward full vanilla support & more versions
+
+RustCraft targets **seamless vanilla parity on 1.21.1 first**, then additional Java Edition versions. The current
+structure keeps version-specific facts together so that can happen without a rewrite:
+
+- `mc/ids.rs` and `resources/sound_events.json` and `resources/registry.json` are generated from vanilla data-generator
+  reports; adding a version means adding a version profile (protocol number, packet id tables, registry tables)
+  selected at handshake time. Today the 1.21.1 profile is compiled in.
+- World, chunk, light, player and UI systems are already version-agnostic; the main version-specific pieces are packet
+  layouts, registry ids and per-version asset lookups.
+
+Planned order of work:
+
+Done so far toward that goal: singleplayer worlds (real vanilla worldgen through a local server), vanilla
+first-person hand rendering (`HeldItemRenderer` arm/held-item transforms, equip dip, swing and view bobbing),
+sprinting (state machine, FOV boost, dust particles, server sync), offhand swap/use, item dropping, client-side
+sky/block relighting on block edits, local dropped-item physics, continuous mining swing, improved water shading,
+optional Perlin-Worley volumetric clouds and an optional shader-style lighting path (2048² PCF sun shadow map,
+HDR sky/fog/lighting, bloom, filmic tonemap), a Windows setup installer with GitHub Releases auto-updates,
+third-person camera with
+your own armored body, dropped items and projectiles,
+**every mob type in 1.21.1 rendered with its exact vanilla model geometry and textures** (humanoids, villagers/illagers
+with composited outfits, animals, ocean life, nether mobs, warden, wither, ender dragon, vehicles), vanilla armor layer
+models, **metadata-driven variants, wool colours, AnimalModel baby transforms, sitting/sleeping/armor-stand poses**,
+the imported vanilla keyframe animations, the ender-dragon segment-chain renderer, wither side-head tracking, riding
+poses and the sheep/horse/panda/parrot/ravager/golem/axolotl/boat animation work, off-hand items,
+minecarts/boats/falling blocks/TNT, particles, live server resource-pack download + application
+(hot-swapped textures/models/lang), chest models, live light/section updates, Microsoft device-code sign-in with
+refresh tokens, sound effects, boss bars, scoreboards and titles, and slot parsing for trims/banner patterns/
+instruments/jukebox data.
+
+1. **Vanilla parity (1.21.1):** item frames/paintings/display entities and special projectiles (fangs, shulker
+   bullets, llama spit); anvil/enchanting/brewing/trading/sign UIs, more block-entity models (signs, banners, bells,
+   heads), block-placement prediction, chat signing / profile keys for strict online servers, more movement details
+   (slabs/stairs collisions, cobwebs, elytra, vehicle steering), item component rendering (enchantment glint, trims,
+   dyed leather), block-predicate/tool components, music.
+2. **Version layer:** runtime version profiles generated from each version's data-generator reports, with 1.21.x
+   first (1.21 → 1.21.1 is mostly identical) and older/newer releases after. Singleplayer would download the matching
+   server jar per version from the same profile.
+3. **Account polish:** persistent token refresh for Microsoft accounts, better error reporting for Xbox/family settings.
+
+---
+
+## Known limitations (honest scope)
+
+- **Protocol version:** supports Minecraft: Java Edition **1.21.1 (767)**. Other protocol versions are rejected; 26.x is not supported.
+- **Entities:** every living mob in the 1.21.1 registry is drawn with its **exact vanilla model geometry and
+  texture** (101 definitions, including armour stands and the zombie giant), plus dropped items, projectiles,
+  experience orbs, minecarts, boats, falling blocks and primed TNT. Metadata drives variants, wool colours, baby
+  transforms, equipment and poses. Caveats:
+  - The imported keyframe animations cover breeze, armadillo, bat, camel, frog, sniffer and warden, and the
+    metadata/equipment-driven layers cover collars, saddles, horse armor, llama carpets, wolf armor, charged
+    creepers, energy-swirl glow on creepers/withers, iron-golem cracks, the snow-golem pumpkin, the dragon/breeze
+    eye layers and the listed poses. Remaining model/animation gaps: the ender dragon's death explosion overlay and
+    rays, crystal beam and block-slowdown wing-rate change are not drawn (landing/takeoff neck pitch uses the
+    hover-style approximation); the energy-swirl overlays scroll their UVs instead of using the additive glow
+    shader; wolf-armor crackiness overlays and the sheep `jeb_` rainbow coat are not modelled; vehicle steering
+    (boat paddling input, horse/camel steering) is not simulated, though the riding pose, saddle straps, camel reins
+    and boat paddles react to server state.
+  - Exact horizontal arm poses depend on equipment metadata, but held item sprites are still placed at a computed
+    hand position rather than parented to the animated arm.
+  - Item frames, paintings, experience-bottle/eye-of-ender details, map art and display entities (block/item/text
+    display), and `evoker_fangs` / `shulker_bullet` / `llama_spit` special models are not drawn (projectiles use
+    item sprites).
+  - Held items are flat billboards at the hand rather than full 3D item models; armor trims, dyed-leather tints and
+    enchantment glint are not applied to armor/items, and tipped-arrow colours are not shown.
+- **Resource packs:** packs are layered over the client jar for blockstates, block models, block/entity/item textures
+  (block atlas, item icons, mob/skin textures), language strings and armor layers; non-vanilla pack features (custom
+  fonts, shaders, custom GUI layouts, `.mcmeta` animation interpolation, sound-file overrides, pack-provided audio) are
+  not supported, and audio events still come from the vanilla index. Packs in `resourcepacks/` are cached by SHA-1.
+- **Chat signing:** messages and commands are sent without Mojang profile signatures. Offline servers and command usage
+  work; servers that strictly enforce signed chat for public messages may reject them. Messages from other players are parsed
+  for the preview text only.
+- **Inventory items:** item components are decoded for inventory sync — including armor trims, banner patterns, goat-horn
+  instruments, jukebox playables, dyed colour, enchanted books, potions, written books, containers and more. The 1.21.1
+  data-component patch layout was also corrected (added count, then removed count, then entries). Still unsupported: the
+  `can_place_on` / `can_break` block-predicate components (adventure-mode tools) and custom `tool` components — an item
+  carrying one of those causes only that slot update to be skipped; item *rendering* does not yet show trims, glint or
+  leather dye colours.
+- **Audio:** sound effects rely on Mojang's asset CDN serving the 1.21.1 sound objects (in the development sandbox that host
+  returned 404, so the procedural fallback was exercised instead). Music tracks are not played.
+- **Microsoft sign-in:** device-code issuance and the UI were verified against Microsoft's live endpoint; the final token
+  exchange requires an account that owns Minecraft and could not be completed in the sandbox. The OAuth refresh token is
+  now stored in `account.json` and used to renew expired sessions silently at startup (the refresh call itself is also
+  unverified without a real account; if it fails, sign in again).
+- **Movement** is a compact custom implementation (walk/sprint/sneak/swim/fly/jump/ladder/collision against full solid
+  blocks). Sprinting replicates the vanilla client state machine, speed, FOV boost, dust particles and server sync;
+  non-full shapes (slabs, stairs, fences) are visual-only for collision; cobwebs, elytra and vehicle steering are not
+  reproduced.
+- **Block entities:** chests (single/trapped/ender) have proper models; other block entities that are drawn by entity
+  renderers in vanilla (for example standing signs, banners, bells, heads, shulker boxes placed as blocks) may render as
+  cubes or their base block.
+- **Rendering options & approximations:** Fast clouds are a 2D plane of rotated gradient noise; Realistic Clouds
+  (off by default) ray-march a 96-block cumulus slab in 34 steps against a 64³ Perlin-Worley noise volume (generated
+  on first use) with two density probes toward the sun for self-shadowing, a multiple-scattering approximation and
+  early termination rather than true multiple scattering or temporal accumulation, so very close clouds look soft
+  and the 3D noise sees some interpolation detail limits. Advanced Lighting (off by default) is a
+  shader/vertex-lighting pipeline, not a ray tracer: block light colours are fixed warm/cool curves derived from
+  the two light nibbles (no per-source RGB light propagation); sun shadows come from a single 2048² orthographic
+  depth map covering roughly ±96 blocks around the view position (3×3 PCF, border fade, shadows disabled below
+  ~2° sun elevation and beyond the map radius), so distant terrain receives no shadows; shadow casting covers opaque
+  and alpha-tested cutout chunk geometry (not mobs, players or water); bloom is a screen-space quarter-resolution
+  Gaussian chain, and tonemapping/grading happen in the blit pass. Water shading uses analytic scrolling wave normals
+  and a procedural Fresnel sky reflection rather than world-space screen-space reflections or vanilla's exact fluid
+  mesh animation.
+- **Auto-updates & installer:** Windows only. The updater checks the public GitHub Releases API without a token (60
+  requests/hour per IP, so shared NATs can occasionally get a rate-limit error; the UI just reports the check
+  failed and can retry) and has no prerelease channels or delta updates. The installer is not code-signed yet, so
+  Windows SmartScreen may show a warning on first run. Auto-updates install the per-user copy under
+  `%LOCALAPPDATA%\Programs\RustCraft`; if you run the portable `RustCraft.exe` from elsewhere, an update still
+  installs into that per-user folder and starts the installed copy.
+- **Lighting on block edits:** the client-side light engine works on loaded chunks with block-level
+  opacity/emission values; partial-shape occlusion (for example stacked slabs, farmland or leaves' full-cube face
+  shapes) is approximated by the block's light-filter value, and light propagation into chunks that are not loaded
+  is deferred until they arrive with server light data. Dropped-item simulation collides against full bounding-box
+  block shapes rather than exact voxel shapes (slabs, stairs and fences act as full cubes for items).
+- **Hand, held items & camera:** the first-person hand and held items use the vanilla `HeldItemRenderer` transforms
+  (arm model/sleeve, block and generated/handheld/rod display transforms, equip dip, swing, view bobbing, fixed 70°
+  hand projection). Caveats: non-block held items are flat sprite quads from the dynamic item atlas rather than
+  vanilla's extruded 3D item meshes; special first-person item states and models (eating/drinking, shield blocking,
+  bow/crossbow drawing, spyglass, filled maps, riptide, brush, special shield/trident models) are drawn with the
+  generic item transform; the first-person hand always uses the default Steve arm texture (custom account skins are
+  not applied anywhere yet); third-person held items still use computed hand anchors rather than being parented to
+  the animated arm. Third-person camera and your own armored body are shown; capes and elytra are not rendered.
+  Block placement is not predicted client-side (the block appears when the server confirms it).
+- **Singleplayer:** needs a Java 21 runtime on `PATH` and downloads the official 1.21.1 server jar once (~50 MB) plus
+  the usual chunk-generation time on the first start of a world. The world is saved when you leave the world normally or
+  close the window; if the process is force-killed the world may lose the last few seconds of unsaved progress (the next
+  launch stops the stale server process). "Open to LAN", world options after creation and datapacks are not exposed in
+  the UI (the world folder under `saves/` can be edited or replaced like any vanilla world).
+- First launch with a large render distance can take a few seconds while chunks arrive from the server; the streaming
+  scheduler prioritizes near chunks and uploads progressively.
+- Screenshot notes: the screenshots were taken against unmodified vanilla 1.21.1 servers (and the singleplayer worlds
+  are plain vanilla 1.21.1 worlds). `/time`, `/weather`, `/tp`, `/give`, `/fill`, `/setblock`, `/bossbar`, `/scoreboard`,
+  `/title` and `/item replace` were used to stage the scenes; the terrain itself is untouched vanilla world generation.
+
+---
+
+## License / trademarks
+
+The RustCraft source code is MIT-licensed. It is not affiliated with, endorsed by, or containing code or assets from
+Mojang Studios or Microsoft. Minecraft is a trademark of Mojang Synergies AB. RustCraft reads assets from a client jar
+that you supply yourself and downloads public game resources from Mojang's CDN at runtime.

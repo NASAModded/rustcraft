@@ -1,0 +1,9 @@
+/target
+/.cache
+/assets/minecraft-client.jar
+/*.png
+!/docs/*.png
+
+/dist/*.exe
+/dist/SHA256SUMS.txt
+/dist/RustCraft-Setup*.exe

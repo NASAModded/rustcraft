@@ -1,0 +1,85 @@
+RustCraft - native Minecraft: Java Edition 1.21.1 client
+=======================================================
+
+Run RustCraft from the Start Menu (or RustCraft.exe) to open the server list.
+
+Installing: run RustCraft-Setup-<version>.exe. It installs per-user into
+%LOCALAPPDATA%\Programs\RustCraft (no admin prompt), adds Start Menu and optional desktop
+shortcuts, and registers an uninstaller in Windows Settings > Apps. Settings, worlds and
+accounts live in %APPDATA%\RustCraft\RustCraft\data and are kept across updates.
+
+Auto-updates: RustCraft checks github.com/NASAModded/rustcraft Releases on startup and shows an
+update banner on the main menu (Install now / What's new / Later); Esc > About has the full update
+card, release notes and the startup-check switch. Installing an update downloads the setup exe,
+runs it silently and restarts RustCraft. Use --no-update to skip the startup check,
+--check-update to test for updates from a terminal, or --update-feed <url> for a custom feed.
+
+Vanilla assets are NOT bundled. RustCraft reads textures, models, language and HUD sprites
+from an official Minecraft 1.21.1 client jar. It searches, in order:
+
+  1. --client-jar <path> argument
+  2. RUSTCRAFT_MC_JAR environment variable (legacy FERRITE_MC_JAR also works)
+  3. assets\minecraft-client.jar next to RustCraft.exe
+  4. ..\assets\minecraft-client.jar (the project assets folder when run from dist\)
+  5. %USERPROFILE%\.gradle\caches\fabric-loom\1.21.1\minecraft-client.jar
+  6. %APPDATA%\.minecraft\versions\1.21.1\1.21.1.jar
+
+If none exists, run the bundled scripts\setup.ps1 (in the install folder) from PowerShell, or
+pass --client-jar.
+Examples:
+  RustCraft.exe
+  RustCraft.exe --connect 127.0.0.1:25565 --username RustCraft
+  RustCraft.exe --world "My World"
+  RustCraft.exe --client-jar "C:\path\to\1.21.1.jar" --debug
+
+Singleplayer: open the SINGLEPLAYER tab in the menu, create a world and press Create & Play
+(or --world <NAME>). Worlds are saved in the data folder under saves\. Singleplayer runs
+the official vanilla 1.21.1 server locally (downloaded once from Mojang, ~50 MB) and
+requires a Java 21 runtime on PATH.
+
+Online-mode servers: click "Sign in with Microsoft" in the Play panel and enter the
+one-time code at https://www.microsoft.com/link, or set RUSTCRAFT_ACCESS_TOKEN and
+RUSTCRAFT_UUID before launching. Offline-mode / local servers need no credentials.
+Sound effects are fetched on demand from Mojang's asset CDN and cached in the data folder.
+
+Features: real 1.21.1 protocol, server light (sky + block), remote players with skins and
+name tags, every mob type in 1.21.1 rendered with its EXACT vanilla model geometry and native
+textures (humanoids, villagers & illagers with composited outfits, animals, pets, ocean life,
+nether mobs, warden, wither, ender dragon, vehicles), vanilla renderer scales, metadata-driven
+variants (cats, wolves, horses, parrots, rabbits, axolotls, frogs, pandas, tropical fish,
+mooshrooms, foxes, shulkers, sheep wool colours, striders, pufferfish sizes, slime sizes),
+vanilla AnimalModel baby transforms, imported vanilla keyframe animations (breeze, armadillo,
+bat, camel, frog, sniffer, warden), the full ender-dragon segment-chain renderer with eye layer,
+wither side-head tracking / spawn scale / armor swirl, iron-golem cracks & sway, ravager
+attack/stun/roar, sheep grazing, snow-golem pumpkin head, horse eating/angry/tail + saddle
+straps, panda thunderstorm sitting, axolotl swim/play-dead cycles, parrot jukebox PARTY dance,
+salmon/tropical-fish/pufferfish renderer transforms, boat paddling, riding pose, armor-stand
+hit shake, collars, saddles, horse/wolf armor, llama carpets, creeper swell & charged overlay,
+panda/cat/allay/vex states, illager/skeleton/zombie/piglin arm poses, shulker wall mounting,
+smooth sub-tick interpolation (camera, mobs, remote players, items) for frame-rate independent
+motion, vanilla HeldItemRenderer first-person hand & held items (arm model, equip dip, swing,
+view bobbing), sprinting (state machine, FOV boost, dust particles, server sync), offhand swap/use
+and item dropping (Q / Ctrl+Q), client-side sky+block light engine for block edits (relight +
+remesh on break/place), locally simulated dropped-item physics, continuous mining swing,
+deep blue-green water with wave normals, Fresnel reflection and sun glitter, optional
+Realistic Volumetric Clouds (off by default; Perlin-Worley 3D noise ray-march, lazily built),
+optional Advanced Lighting (off by default; 2048² PCF sun shadow map, HDR target,
+hemisphere/warm colored light, twilight fill, HDR sun/moon sky, sun-tinted fog, emissive
+bloom, filmic tonemap + grade) in Graphics & HUD,
+full armor-stand poses, vanilla armor layer
+models with native armor textures, main- and off-hand items, hurt flash and death tilt,
+minecarts, boats, falling blocks, TNT, dropped items and projectiles, particles, third-person
+camera with your own armored body, first-person hand
+with held blocks and item sprites, live server resource-pack download & application,
+attacking/interacting with entities, survival inventory/crafting/chests, boss bars,
+scoreboards, titles, Microsoft sign-in, sound effects and singleplayer worlds.
+
+Controls: WASD move, Space jump (double-tap for creative flight), Shift sneak/descend,
+Ctrl or double-tap W sprint, F swap main/offhand, Q / Ctrl+Q drop item / stack, F5 camera
+(first/third person), LMB attack / break / pick up, RMB interact / place / use / split stacks,
+1-9/wheel hotbar, E inventory / crafting / containers (Shift-click quick-move, 1-9 swap,
+F offhand swap, Q drop), T or / chat/command, Tab player list, F3 optimizer overlay, F1 key
+help, Esc pause/Performance panel.
+
+Repository, releases and full documentation: https://github.com/NASAModded/rustcraft
+(README.md is also included in the install folder or next to this file.)

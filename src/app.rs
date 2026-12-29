@@ -1,0 +1,629 @@
+//! Window + event loop + egui/wgpu integration for RustCraft.
+
+use crate::game::{Game, InputState, SessionState};
+use crate::perf::{Settings};
+use crate::render::renderer::install_scene_renderer;
+use crate::render::RenderBridge;
+use crate::ui::{self, Screen, UiState};
+use crate::world::assets::Assets;
+use crate::world::registry::Registry;
+use egui::ViewportId;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+pub struct AppOptions {
+    pub width: u32,
+    pub height: u32,
+    pub autoconnect: Option<String>,
+    pub world: Option<String>,
+    pub start_debug: bool,
+    pub open_perf: bool,
+    pub no_update_check: bool,
+    pub quit_after: Option<f32>,
+}
+
+pub struct App {
+    registry: Arc<Registry>,
+    assets: Arc<Assets>,
+    settings: Settings,
+    data_dir: PathBuf,
+    bridge: Arc<Mutex<RenderBridge>>,
+    game: Option<Game>,
+    egui_ctx: egui::Context,
+    painter: Option<egui_wgpu::winit::Painter>,
+    egui_state: Option<egui_winit::State>,
+    ui: Option<UiState>,
+    window: Option<Arc<Window>>,
+    last_frame: Instant,
+    start_time: Instant,
+    opts: AppOptions,
+    frame_count: u64,
+    last_fps_print: Instant,
+    vsync_applied: Option<bool>,
+    was_dead: bool,
+    mods: ModifiersState,
+    ctrl_held: bool,
+}
+
+impl App {
+    pub fn new(registry: Arc<Registry>, assets: Arc<Assets>, settings: Settings, data_dir: PathBuf, opts: AppOptions) -> Self {
+        let egui_ctx = egui::Context::default();
+        ui::apply_style(&egui_ctx);
+        let bridge = Arc::new(Mutex::new(RenderBridge::default()));
+        let mut game = Game::new(registry.clone(), assets.clone(), settings.clone(), bridge.clone());
+        game.enable_audio(&data_dir);
+        Self {
+            registry,
+            assets,
+            settings,
+            data_dir,
+            bridge,
+            game: Some(game),
+            egui_ctx,
+            painter: None,
+            egui_state: None,
+            ui: None,
+            window: None,
+            last_frame: Instant::now(),
+            start_time: Instant::now(),
+            opts,
+            frame_count: 0,
+            last_fps_print: Instant::now(),
+            vsync_applied: None,
+            was_dead: false,
+            mods: ModifiersState::empty(),
+            ctrl_held: false,
+        }
+    }
+
+    fn init_runtime(&mut self, window: Arc<Window>) {
+        let ctx = self.egui_ctx.clone();
+        let config = egui_wgpu::WgpuConfiguration::default();
+        let options = egui_wgpu::RendererOptions {
+            msaa_samples: 1,
+            depth_stencil_format: None,
+            dithering: true,
+            predictable_texture_filtering: false,
+        };
+        let mut painter = pollster::block_on(egui_wgpu::winit::Painter::new(ctx.clone(), config, false, options));
+        if let Err(e) = pollster::block_on(painter.set_window(ViewportId::ROOT, Some(window.clone()))) {
+            eprintln!("Failed to initialise wgpu surface: {e}");
+            std::process::exit(1);
+        }
+        let Some(rs) = painter.render_state() else {
+            eprintln!("wgpu render state unavailable");
+            std::process::exit(1);
+        };
+        install_scene_renderer(&rs, &self.assets);
+        let mut ui_state = UiState::new(&ctx, &self.assets, &self.data_dir);
+        let auto_update = self.game.as_ref().map(|g| g.settings.auto_update).unwrap_or(self.settings.auto_update);
+        if auto_update && !self.opts.no_update_check {
+            ui_state.updater.check_async();
+        }
+        if let Some(acc) = ui_state.account.clone() {
+            if let Some(game) = self.game.as_mut() {
+                game.set_account(Some(acc.clone()));
+                game.settings.username = acc.name;
+            }
+        }
+        let info = rs.adapter.get_info();
+        ui_state.gpu_name = format!("{} - {:?}", info.name, info.backend);
+        log::info!("GPU: {} ({:?})", info.name, info.backend);
+        if let Some(addr) = self.opts.autoconnect.clone() {
+            ui_state.autotest_join = Some(addr);
+        }
+        if self.opts.start_debug {
+            ui_state.show_debug = true;
+        }
+        let egui_state = egui_winit::State::new(
+            ctx.clone(),
+            ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+            Some(4096),
+        );
+        self.painter = Some(painter);
+        self.egui_state = Some(egui_state);
+        self.ui = Some(ui_state);
+        self.window = Some(window);
+        self.last_frame = Instant::now();
+        self.start_time = Instant::now();
+        // Initial ping sweep once UI is alive.
+        if let Some(ui) = self.ui.as_mut() {
+            ui.refresh_pings();
+        }
+        // --world <NAME>: open or create a singleplayer world and play it immediately.
+        if let Some(name) = self.opts.world.clone() {
+            let existing = crate::local::list_worlds(&self.data_dir)
+                .into_iter()
+                .find(|w| w.name.eq_ignore_ascii_case(&name));
+            let entry = existing.or_else(|| crate::local::create_world(&self.data_dir, &name, "", "survival").ok());
+            if let (Some(entry), Some(ui_state)) = (entry, self.ui.as_mut()) {
+                ui::launch_local_world(ui_state, &self.data_dir, entry);
+            }
+        }
+        self.egui_ctx.request_repaint();
+    }
+
+    fn handle_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(window), Some(painter), Some(egui_state), Some(ui), Some(game)) =
+            (self.window.clone(), self.painter.as_mut(), self.egui_state.as_mut(), self.ui.as_mut(), self.game.as_mut())
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let raw_dt = (now - self.last_frame).as_secs_f32();
+        let dt = raw_dt.clamp(0.0001, 0.25);
+        self.last_frame = now;
+        self.frame_count += 1;
+        if self.last_fps_print.elapsed().as_secs_f32() > 5.0 && raw_dt > 0.0 {
+            // log only at debug level to keep the console quiet
+            log::debug!("frame {:.2} ms ({:.0} fps)", raw_dt * 1000.0, 1.0 / raw_dt.max(0.0001));
+            self.last_fps_print = now;
+        }
+
+        // deferred CLI join request
+        if let Some(addr) = ui.autotest_join.take() {
+            ui.error_banner = None;
+            ui.last_disconnect = None;
+            ui.screen = Screen::Connecting;
+            ui.connecting_started = Some(Instant::now());
+            ui.connecting_address = addr.clone();
+            game.connect(&addr);
+        }
+        if self.opts.open_perf && game.is_in_game() && ui.screen == Screen::InGame && !ui.pause_open {
+            ui.pause_open = true;
+            ui.wants_pointer_lock = Some(false);
+            ui.options_tab = ui::OptionsTab::Performance;
+        }
+
+        // Make sure aspect and offscreen target sizes follow the real window size.
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            if let Ok(mut b) = self.bridge.lock() {
+                b.screen_dimensions = [size.width as f32, size.height as f32];
+            }
+        }
+
+        // --- perf tracking & optimizer ---
+        let overlays_block = ui.pause_open || ui.chat_open || ui.inventory_open || game.inventory.server_opened || !ui.pointer_locked || !window.has_focus();
+        let paused = !game.is_in_game() || overlays_block;
+        let perf_dt_ms = raw_dt * 1000.0;
+        if game.is_in_game() && self.frame_count > 3 {
+            let changed = game.perf.on_frame(perf_dt_ms, &mut game.settings, paused);
+            if changed {
+                log::info!("optimizer: scale {:.2}, effective RD {}", game.perf.render_scale, game.perf.effective_render_distance);
+            }
+        }
+
+        // VSync changes
+        let want_vsync = game.settings.vsync;
+        if self.vsync_applied != Some(want_vsync) {
+            painter.set_surface_config(egui_wgpu::SurfaceConfig {
+                present_mode: if want_vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
+                desired_maximum_frame_latency: Some(1),
+            });
+            self.vsync_applied = Some(want_vsync);
+        }
+
+        // Game simulation/network update happens before UI so HUD data is current.
+        game.update(dt, false);
+        // Death frees the cursor for the death screen; respawning re-captures it.
+        if game.is_in_game() && game.dead != self.was_dead {
+            self.was_dead = game.dead;
+            if game.dead {
+                ui.wants_pointer_lock = Some(false);
+            } else if ui.screen == Screen::InGame && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened {
+                ui.wants_pointer_lock = Some(true);
+            }
+        } else if !game.is_in_game() {
+            self.was_dead = false;
+        }
+        // Keep HUD item icons warm for hotbar entries.
+        ui.ensure_all_hotbar_icons(&self.egui_ctx, &self.assets, &self.registry, game);
+
+        // --- egui frame ---
+        let raw_input = egui_state.take_egui_input(&window);
+        let data_dir = self.data_dir.clone();
+        let bridge = self.bridge.clone();
+        let full_output = self.egui_ctx.run_pass(raw_input, |ctx| {
+            ui::draw(ctx, ui, game, &bridge, &data_dir);
+        });
+        egui_state.handle_platform_output(&window, full_output.platform_output);
+
+        let ppp = full_output.pixels_per_point;
+        if log::log_enabled!(log::Level::Info) && self.frame_count <= 200 && self.frame_count % 40 == 0 {
+            let fb = self.bridge.lock().unwrap().feedback.clone();
+            log::info!("frame {}: raw shapes={} screen={:?} ppp={} target={}x{} visible_chunks={} triangles={} ui_screen={:?} session={:?}", self.frame_count, full_output.shapes.len(), self.egui_ctx.content_rect(), ppp, fb.target_w, fb.target_h, fb.visible_chunks, fb.triangles, ui.screen, game.state);
+        }
+        let clipped = self.egui_ctx.tessellate(full_output.shapes, ppp);
+        let mut textures_delta = full_output.textures_delta;
+        let clear = [0.016, 0.022, 0.035, 1.0];
+
+        // Apply pointer request produced by UI this frame (e.g. Enter World / Pause).
+        apply_pointer_request(&window, ui, game);
+        if ui.pointer_locked {
+            let _ = window.set_cursor_visible(false);
+        }
+
+        painter.paint_and_update_textures(
+            ViewportId::ROOT,
+            ppp,
+            clear,
+            &clipped,
+            &mut textures_delta,
+            Vec::new(),
+            &window,
+        );
+        if ui.pointer_locked {
+            let _ = window.set_cursor_visible(false);
+        }
+
+        // Auto-update: the installer has been launched. Save state, stop the local vanilla
+        // server and exit so setup can replace the executable and restart the new version.
+        if ui.update_exit_requested() {
+            ui::save_servers(&data_dir, &ui.servers);
+            ui::save_settings(&data_dir, &game.settings);
+            ui.local_server = None;
+            game.disconnect_to_menu();
+            event_loop.exit();
+            return;
+        }
+
+        // Quit-after for automated smoke tests.
+        if let Some(limit) = self.opts.quit_after {
+            if self.start_time.elapsed().as_secs_f32() >= limit {
+                event_loop.exit();
+                return;
+            }
+        }
+        // FPS cap
+        if game.settings.max_fps > 0 && !game.settings.vsync {
+            let target = 1.0 / game.settings.max_fps as f32;
+            let elapsed = self.last_frame.elapsed().as_secs_f32();
+            if elapsed < target {
+                std::thread::sleep(std::time::Duration::from_secs_f32(target - elapsed));
+            }
+        }
+    }
+
+    fn handle_keyboard(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
+        if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
+            self.ctrl_held = state == ElementState::Pressed;
+        }
+        let ctrl_down = self.mods.control_key() || self.ctrl_held;
+        let Some(ui) = self.ui.as_mut() else { return };
+        let Some(game) = self.game.as_mut() else { return };
+        let pressed = state == ElementState::Pressed;
+        let in_game = game.is_in_game() && ui.screen == Screen::InGame;
+
+        // Global keys that work even when overlays are open.
+        if pressed && !repeat && code == KeyCode::Escape {
+            if ui.chat_open {
+                ui.chat_open = false;
+                ui.chat_input.clear();
+                ui.wants_pointer_lock = Some(true);
+            } else if ui.inventory_open || game.inventory.server_opened {
+                ui.inventory_open = false;
+                if game.inventory.server_opened || game.inventory.window_id != 0 {
+                    game.close_inventory_screen();
+                }
+                ui.wants_pointer_lock = Some(true);
+            } else if ui.pause_open {
+                ui.pause_open = false;
+                ui.wants_pointer_lock = Some(true);
+            } else if in_game && ui.pointer_locked {
+                ui.pause_open = true;
+                ui.wants_pointer_lock = Some(false);
+            } else if ui.screen == Screen::Connecting {
+                game.disconnect_to_menu();
+                ui.screen = Screen::Menu;
+                ui.connecting_started = None;
+            } else if ui.last_disconnect.is_some() {
+                ui.last_disconnect = None;
+            }
+            return;
+        }
+        if pressed && !repeat && code == KeyCode::F3 {
+            ui.show_debug = !ui.show_debug;
+            return;
+        }
+        if pressed && !repeat && code == KeyCode::KeyE && (ui.inventory_open || game.inventory.server_opened) {
+            ui.inventory_open = false;
+            if game.inventory.server_opened || game.inventory.window_id != 0 {
+                game.close_inventory_screen();
+            }
+            ui.wants_pointer_lock = Some(true);
+            return;
+        }
+        if pressed && !repeat && code == KeyCode::F1 {
+            ui.show_help = !ui.show_help;
+            return;
+        }
+        if !in_game {
+            return;
+        }
+        // Tab list (works while cursor locked)
+        if code == KeyCode::Tab && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened {
+            ui.show_tab = pressed;
+            return;
+        }
+        if !ui.pointer_locked || !pressed {
+            // releases / unlocking keys
+        }
+        if let Some(input) = Some(&mut game.input) {
+            let active = ui.pointer_locked && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened && !game.dead;
+            match code {
+                KeyCode::KeyW => input.forward = pressed && active,
+                KeyCode::KeyS => input.back = pressed && active,
+                KeyCode::KeyA => input.left = pressed && active,
+                KeyCode::KeyD => input.right = pressed && active,
+                KeyCode::Space => {
+                    input.jump = pressed && active;
+                    if pressed && !repeat && active {
+                        game.on_key_space();
+                    }
+                }
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => input.sneak = pressed && active,
+                KeyCode::ControlLeft | KeyCode::ControlRight => input.sprint = pressed && active,
+                _ => {}
+            }
+        }
+        if !pressed || repeat || !ui.pointer_locked || ui.pause_open || ui.chat_open || ui.inventory_open || game.inventory.server_opened || game.dead {
+            return;
+        }
+        match code {
+            KeyCode::KeyT => {
+                ui.chat_open = true;
+                ui.chat_input.clear();
+                ui.wants_pointer_lock = Some(false);
+            }
+            KeyCode::Slash => {
+                ui.chat_open = true;
+                ui.chat_input = "/".into();
+                ui.wants_pointer_lock = Some(false);
+            }
+            KeyCode::KeyE => {
+                ui.inventory_open = true;
+                ui.inv_search.clear();
+                ui.wants_pointer_lock = Some(false);
+            }
+            KeyCode::KeyF => game.swap_offhand(),
+            KeyCode::KeyQ => game.drop_selected(ctrl_down),
+            KeyCode::F5 => game.cycle_camera(),
+            KeyCode::Digit1 | KeyCode::Numpad1 => game.select_slot(0),
+            KeyCode::Digit2 | KeyCode::Numpad2 => game.select_slot(1),
+            KeyCode::Digit3 | KeyCode::Numpad3 => game.select_slot(2),
+            KeyCode::Digit4 | KeyCode::Numpad4 => game.select_slot(3),
+            KeyCode::Digit5 | KeyCode::Numpad5 => game.select_slot(4),
+            KeyCode::Digit6 | KeyCode::Numpad6 => game.select_slot(5),
+            KeyCode::Digit7 | KeyCode::Numpad7 => game.select_slot(6),
+            KeyCode::Digit8 | KeyCode::Numpad8 => game.select_slot(7),
+            KeyCode::Digit9 | KeyCode::Numpad9 => game.select_slot(8),
+            _ => {}
+        }
+    }
+}
+
+fn apply_pointer_request(window: &Arc<Window>, ui: &mut UiState, game: &mut Game) {
+    // While dead the cursor must stay free so the death screen buttons are clickable.
+    if game.is_in_game() && game.dead {
+        if ui.pointer_locked {
+            release_pointer(window, ui, game);
+        }
+        ui.wants_pointer_lock = None;
+        return;
+    }
+    let Some(want) = ui.wants_pointer_lock.take() else { return };
+    if want && game.is_in_game() && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened && !game.dead {
+        let locked = window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+            || window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+        if locked {
+            let _ = window.set_cursor_visible(false);
+            ui.pointer_locked = true;
+            game.input.pointer_active = true;
+        } else {
+            ui.pointer_locked = false;
+            game.input.pointer_active = false;
+            ui.pause_open = true;
+        }
+    } else if !want {
+        release_pointer(window, ui, game);
+    }
+}
+
+fn release_pointer(window: &Window, ui: &mut UiState, game: &mut Game) {
+    let _ = window.set_cursor_grab(CursorGrabMode::None);
+    let _ = window.set_cursor_visible(true);
+    ui.pointer_locked = false;
+    game.input.pointer_active = false;
+    game.input.forward = false;
+    game.input.back = false;
+    game.input.left = false;
+    game.input.right = false;
+    game.input.jump = false;
+    game.input.sneak = false;
+    game.input.sprint = false;
+    game.input.primary_down = false;
+    game.input.secondary_down = false;
+    game.input.primary_pressed = false;
+    game.input.secondary_pressed = false;
+    game.input.primary_released = false;
+    game.input.secondary_released = false;
+    ui.show_tab = false;
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("RustCraft - Minecraft 1.21.1 Client")
+            .with_inner_size(LogicalSize::new(self.opts.width as f64, self.opts.height as f64))
+            .with_min_inner_size(LogicalSize::new(960.0, 600.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("failed to create window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        self.init_runtime(window);
+        event_loop.set_control_flow(ControlFlow::Poll);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        let Some(window) = self.window.clone() else { return };
+        if window_id != window.id() {
+            return;
+        }
+        // Let egui see the event first so text fields / buttons work.
+        let response = if let Some(state) = self.egui_state.as_mut() {
+            state.on_window_event(&window, &event)
+        } else {
+            egui_winit::EventResponse { consumed: false, repaint: false }
+        };
+        // Handle our raw input before/after; gameplay keys are only active when pointer is locked.
+        match &event {
+            WindowEvent::RedrawRequested => {
+                self.handle_redraw(event_loop);
+            }
+            WindowEvent::CloseRequested => {
+                if let Some(ui) = self.ui.as_mut() {
+                    ui::save_servers(&self.data_dir, &ui.servers);
+                }
+                if let Some(game) = self.game.as_ref() {
+                    ui::save_settings(&self.data_dir, &game.settings);
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Resized(sz) => {
+                if let (Some(painter), Some(w), Some(h)) = (self.painter.as_mut(), NonZeroU32::new(sz.width), NonZeroU32::new(sz.height)) {
+                    painter.on_window_resized(ViewportId::ROOT, w, h);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if !*focused {
+                    if let (Some(window), Some(ui), Some(game)) = (self.window.as_ref(), self.ui.as_mut(), self.game.as_mut()) {
+                        if ui.pointer_locked {
+                            release_pointer(window, ui, game);
+                            if game.is_in_game() {
+                                ui.pause_open = true;
+                            }
+                        }
+                        game.input.reset();
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.mods = modifiers.state();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let locked_modes = self.ui.as_ref().map(|u| u.pointer_locked || u.pause_open || u.chat_open || u.inventory_open || u.screen == Screen::Connecting).unwrap_or(false)
+                    || self.game.as_ref().map(|g| g.inventory.server_opened).unwrap_or(false);
+                if !response.consumed || locked_modes || event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        self.handle_keyboard(code, event.state, event.repeat);
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (Some(ui), Some(game)) = (self.ui.as_mut(), self.game.as_mut()) else { return };
+                if !game.is_in_game() || ui.screen != Screen::InGame {
+                    // click on "Click to play" when paused overlays are closed
+                    return;
+                }
+                if ui.pointer_locked && ui.screen == Screen::InGame {
+                    let pressed = *state == ElementState::Pressed;
+                    match button {
+                        MouseButton::Left => {
+                            game.input.primary_down = pressed;
+                            if pressed {
+                                game.input.primary_pressed = true;
+                            } else {
+                                game.input.primary_released = true;
+                            }
+                        }
+                        MouseButton::Right => {
+                            game.input.secondary_down = pressed;
+                            if pressed {
+                                game.input.secondary_pressed = true;
+                            } else {
+                                game.input.secondary_released = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if *state == ElementState::Pressed && *button == MouseButton::Left && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened && !game.dead && !response.consumed {
+                    ui.wants_pointer_lock = Some(true);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (Some(ui), Some(game)) = (self.ui.as_mut(), self.game.as_mut()) else { return };
+                if game.is_in_game() && ui.pointer_locked && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened {
+                    let scroll = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => *y,
+                        MouseScrollDelta::PixelDelta(p) => (p.y / 48.0) as f32,
+                    };
+                    if scroll.abs() > 0.01 {
+                        let dir = if scroll > 0.0 { -1 } else { 1 };
+                        let next = (game.selected_slot as i32 + dir).rem_euclid(9) as usize;
+                        game.select_slot(next);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if let (Some(ui), Some(game)) = (self.ui.as_ref(), self.game.as_mut()) {
+                if ui.pointer_locked && game.is_in_game() && !ui.pause_open && !ui.chat_open && !ui.inventory_open && !game.inventory.server_opened {
+                    game.add_look(delta.0 as f32, delta.1 as f32);
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+}
+
+impl InputState {
+    pub fn reset(&mut self) {
+        self.forward = false;
+        self.back = false;
+        self.left = false;
+        self.right = false;
+        self.jump = false;
+        self.sneak = false;
+        self.sprint = false;
+        self.primary_down = false;
+        self.secondary_down = false;
+        self.primary_pressed = false;
+        self.secondary_pressed = false;
+    }
+}
+
+pub fn run(app: App) {
+    let event_loop = EventLoop::new().expect("event loop");
+    let mut app = app;
+    let _ = event_loop.run_app(&mut app);
+}
+
+pub fn _unused(_: &SessionState) {}
