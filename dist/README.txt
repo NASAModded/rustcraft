@@ -47,7 +47,10 @@ requires a Java 21 runtime on PATH.
 Online-mode servers: click "Sign in with Microsoft" in the Play panel and enter the
 one-time code at https://www.microsoft.com/link, or set RUSTCRAFT_ACCESS_TOKEN and
 RUSTCRAFT_UUID before launching. Offline-mode / local servers need no credentials.
-Sound effects are fetched on demand from Mojang's asset CDN and cached in the data folder.
+Sound effects are real vanilla clips, downloaded on demand and cached in the data folder
+(official asset CDN first, then verified community mirrors). Block breaking, mining hits,
+footsteps, landing, attacks, hurt and UI clicks are all played locally in addition to the
+server-sent sounds.
 
 Features: real 1.21.1 protocol, server light (sky + block), remote players with skins and
 name tags, every mob type in 1.21.1 rendered with its EXACT vanilla model geometry and native
@@ -72,10 +75,11 @@ deep blue-green water with wave normals, Fresnel reflection and sun glitter, Min
 fast clouds (vanilla clouds.png 12x12x4-block cell grid with flat face shading, drift and
 distance haze), optional Realistic Volumetric Clouds (off by default; 96^3 Perlin-Worley
 noise ray-march with weather banks, three-probe multi-scattering sunlight, silver lining and
-sunset glow; lazily built in parallel), optional Advanced Lighting (off by default; 2048^2
-PCF sun shadow map, HDR target, hemisphere/warm colored light, twilight fill, HDR sun/moon
-sky, sun-tinted fog, emissive bloom, filmic tonemap + grade; plant and flower sprites use
-even canopy lighting and never self-shadow) in Graphics & HUD,
+sunset glow; lazily built in parallel), optional Advanced Lighting (off by default; vanilla-
+faithful light model: fixed face shading, sky/block light curves, neutral day, dim blue night,
+warm torches; 2048^2 PCF sun shadow map that only removes a soft sun kicker, HDR sun/moon sky,
+dusk horizon glow, subtle emissive bloom, shoulder tonemap without colour grading; plant and
+flower sprites shade evenly and never self-shadow) in Graphics & HUD,
 full armor-stand poses, vanilla armor layer
 models with native armor textures, main- and off-hand items, hurt flash and death tilt,
 minecarts, boats, falling blocks, TNT, dropped items and projectiles, particles, third-person

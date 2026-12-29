@@ -1406,7 +1406,7 @@ impl SceneRenderer {
         let bloom_blur_pipeline = make_post_pipeline("bloom_blur", "fs_bloom_blur");
         let bloom_extract_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rustcraft_bloom_extract_params"),
-            contents: bytemuck::bytes_of(&PostParams { params: [1.05, 0.55, 0.0, 0.0] }),
+            contents: bytemuck::bytes_of(&PostParams { params: [1.12, 0.50, 0.0, 0.0] }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2081,7 +2081,7 @@ impl SceneRenderer {
             flags: [
                 if settings.advanced_lighting { 1.0 } else { 0.0 },
                 1.0,
-                0.58,
+                0.30,
                 0.22,
             ],
         };

@@ -63,11 +63,9 @@ impl App {
         let egui_ctx = egui::Context::default();
         ui::apply_style(&egui_ctx);
         let bridge = Arc::new(Mutex::new(RenderBridge::default()));
-        let game = assets.as_ref().map(|a| {
-            let mut g = Game::new(registry.clone(), a.clone(), settings.clone(), bridge.clone());
-            g.enable_audio(&data_dir);
-            g
-        });
+        // Audio is started once the scene is activated (activate_assets builds the live Game),
+        // not here: this early instance is replaced before the first frame.
+        let game = assets.as_ref().map(|a| Game::new(registry.clone(), a.clone(), settings.clone(), bridge.clone()));
         let setup = if assets.is_none() {
             Some(crate::launcher::SetupState::new(&data_dir, opts.setup_error.clone()))
         } else {
@@ -363,6 +361,13 @@ impl App {
         let full_output = self.egui_ctx.run_pass(raw_input, |ctx| {
             ui::draw(ctx, ui, game, &bridge, &data_dir);
         });
+        // Vanilla-style UI click for menu / overlay interactions (never while the pointer is
+        // captured for gameplay or when clicking merely to re-capture it).
+        let overlays_open = ui.pause_open || ui.chat_open || ui.inventory_open || game.inventory.server_opened || game.dead;
+        let primary_click = self.egui_ctx.input(|i| i.pointer.primary_clicked());
+        if primary_click && (ui.screen != Screen::InGame || (!ui.pointer_locked && overlays_open)) {
+            game.play_ui_click();
+        }
         egui_state.handle_platform_output(&window, full_output.platform_output);
 
         let ppp = full_output.pixels_per_point;

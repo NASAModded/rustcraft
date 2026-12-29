@@ -418,31 +418,32 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
   let hd = normalize(vec2<f32>(dir.x, dir.z) + vec2<f32>(1e-5, 0.0));
   let hs = normalize(vec2<f32>(sun.x, sun.z) + vec2<f32>(1e-5, 0.0));
   let side = pow(max(dot(hd, hs), 0.0), 5.0) * pow(1.0 - up, 5.0);
-  col = col + g.sun_color.rgb * side * 0.45;
+  col = col + g.sun_color.rgb * side * select(0.45, 0.20, adv);
 
   if (adv) {
     let day = g.sun_dir.w;
     let sun_az = normalize(vec2<f32>(sun.x, sun.z) + vec2<f32>(1e-5, 0.0));
     let dir_az = normalize(vec2<f32>(dir.x, dir.z) + vec2<f32>(1e-5, 0.0));
     let az = max(dot(dir_az, sun_az), 0.0);
-    let twilight = 1.0 - smoothstep(0.0, 0.42, abs(sun.y));
-    // Deeper zenith gradient with extra horizon scattering toward the sun's azimuth.
-    col = col + g.sky_zenith.rgb * 0.10 * up * up;
-    col = col + (g.ambient.rgb * 0.10 + g.sun_color.rgb * (pow(az, 3.0) * 0.55)) * pow(1.0 - up, 3.0) * (0.35 + 0.65 * day);
-    col = col + vec3<f32>(1.0, 0.36, 0.12) * (pow(az, 4.0) * pow(1.0 - up, 4.0) * twilight * 0.95);
-    let anti = pow(max(dot(dir_az, -sun_az), 0.0), 2.0) * twilight * pow(1.0 - up, 3.0);
-    col = col + vec3<f32>(0.24, 0.10, 0.30) * anti * 0.45;
-    // HDR sun: blinding core + layered halo / Mie forward scattering feeds bloom.
-    let halo = pow(sd, 24.0) * 0.28 + pow(sd, 180.0) * 0.75 + pow(sd, 6.0) * 0.10;
-    col = col + g.sun_color.rgb * halo * (0.55 + 0.85 * sun_up) * (0.35 + 0.65 * day) * 1.25;
+    // Vanilla-like sunrise/sunset band hugging the horizon toward the sun; the upper sky
+    // stays blue/night so dusk never floods the whole dome orange.
+    let low_sun = 1.0 - smoothstep(0.0, 0.30, abs(sun.y));
+    let dusk = smoothstep(-0.26, 0.0, sun.y) * low_sun;
+    let horizon = pow(1.0 - up, 5.0);
+    col = col + vec3<f32>(1.0, 0.44, 0.20) * (dusk * horizon * (0.25 + 0.75 * pow(az, 2.0)) * 0.45);
+    let anti = pow(max(dot(dir_az, -sun_az), 0.0), 2.0) * dusk * horizon;
+    col = col + vec3<f32>(0.42, 0.24, 0.42) * anti * 0.28;
+    // HDR sun: bright core + soft halo / forward scattering feeds bloom.
+    let halo = pow(sd, 24.0) * 0.18 + pow(sd, 180.0) * 0.55 + pow(sd, 6.0) * 0.05;
+    col = col + g.sun_color.rgb * halo * (0.45 + 0.55 * sun_up) * (0.35 + 0.65 * day) * 1.10;
     let disc = smoothstep(0.99935, 0.99982, sd) * sun_up;
-    col = col + (g.sun_color.rgb * 20.0 + vec3<f32>(1.0, 0.86, 0.62) * 7.0) * disc;
+    col = col + (g.sun_color.rgb * 14.0 + vec3<f32>(1.0, 0.86, 0.62) * 5.0) * disc;
     // Pale moon opposite the sun at night.
     let moon_dir = normalize(vec3<f32>(-sun.x, -sun.y, -sun.z));
     let md = max(dot(dir, moon_dir), 0.0);
     let night = 1.0 - day;
     let moon = smoothstep(0.9993, 0.99975, md) * night;
-    col = col + vec3<f32>(0.86, 0.92, 1.0) * moon * 2.4 + vec3<f32>(0.30, 0.42, 0.68) * pow(md, 160.0) * night * 0.45;
+    col = col + vec3<f32>(0.86, 0.92, 1.0) * moon * 2.0 + vec3<f32>(0.30, 0.42, 0.68) * pow(md, 160.0) * night * 0.35;
   } else {
     // Sun halo + disc.
     let halo = pow(sd, 24.0) * 0.18 + pow(sd, 180.0) * 0.55;
@@ -451,8 +452,9 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     col = mix(col, g.sun_color.rgb * 2.4 + vec3<f32>(0.45, 0.38, 0.28), disc);
   }
 
-  // Stars (visible at night).
-  let stars_vis = g.sky_horizon.w;
+  // Stars (visible at night; in advanced mode they fade in only after the sun has set).
+  let star_gate = select(1.0, 1.0 - smoothstep(-0.22, -0.06, sun.y), adv);
+  let stars_vis = g.sky_horizon.w * star_gate;
   if (stars_vis > 0.01 && dir.y > 0.0) {
     let sp = dir * 170.0;
     let cell = floor(sp);
@@ -536,6 +538,73 @@ fn apply_fog(col: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
   return mix(col, fogc, f);
 }
 
+// ---------------------------------------------------------------------------
+// Vanilla-faithful light model used by the Advanced Lighting path.
+// Celestial (sky) light and warm block light follow Minecraft's lightmap curves and
+// per-face brightness uses vanilla's fixed shade factors, calibrated so fully sky-lit
+// surfaces render at ~1.0 (their vanilla colours). Advanced Lighting only layers a soft
+// shadowed sun boost plus subtle HDR emissive/bloom on top of that base.
+// ---------------------------------------------------------------------------
+const BLOCK_LIGHT_COLOR: vec3<f32> = vec3<f32>(1.0, 0.82, 0.60);
+
+/// Vanilla fixed face brightness: top 1.0, north/south 0.8, west/east 0.6, bottom 0.5.
+fn vanilla_face_shade(face: u32) -> f32 {
+  if (face == 0u) {
+    return 0.5;
+  }
+  if (face == 2u || face == 3u) {
+    return 0.8;
+  }
+  if (face == 4u || face == 5u) {
+    return 0.6;
+  }
+  return 1.0;
+}
+
+/// Day / twilight / night factor: 1 in daylight, 0 at night, smooth through civil twilight.
+fn sky_daylight() -> f32 {
+  return smoothstep(-0.22, 0.14, g.sun_dir.xyz.y);
+}
+
+/// Celestial (sky) light colour: neutral daylight, warm sunrise/sunset, dim blue night.
+fn celestial_light() -> vec3<f32> {
+  let y = g.sun_dir.xyz.y;
+  let day = sky_daylight();
+  let golden = (1.0 - smoothstep(0.02, 0.38, abs(y))) * smoothstep(-0.26, -0.04, y);
+  let day_col = vec3<f32>(0.90, 0.93, 1.0);
+  let night_col = vec3<f32>(0.17, 0.21, 0.36);
+  var c = mix(night_col, day_col, day);
+  let warm = vec3<f32>(1.15, 0.78, 0.52);
+  let golden_col = c * vec3<f32>(1.16, 0.93, 0.78) + warm * 0.16;
+  return mix(c, golden_col, clamp(golden * 0.9, 0.0, 1.0));
+}
+
+/// Direct sunlight energy (0 at night, ~1 at noon) for the shadowed sun boost.
+fn sun_strength() -> f32 {
+  let y = g.sun_dir.xyz.y;
+  return smoothstep(-0.02, 0.22, y) * (0.30 + 0.70 * sky_daylight());
+}
+
+/// Sunlight tint: warm white at noon, golden at the horizon.
+fn sun_tint() -> vec3<f32> {
+  let y = g.sun_dir.xyz.y;
+  let golden = (1.0 - smoothstep(0.02, 0.38, abs(y))) * smoothstep(-0.26, -0.04, y);
+  return mix(vec3<f32>(1.0, 0.97, 0.90), vec3<f32>(1.0, 0.72, 0.46), golden);
+}
+
+/// Vanilla-style combined sky + block light, scaled so full daylight sky is ~1.0.
+fn vanilla_scene_light(sky_l: f32, block_l: f32, face_shade: f32) -> vec3<f32> {
+  let sky_curve = pow(clamp(sky_l, 0.0, 1.0), 1.25);
+  let blk_curve = pow(clamp(block_l, 0.0, 1.0), 1.35) + block_l * 0.05;
+  let sky_term = celestial_light() * (sky_curve * 1.03);
+  let block_term = BLOCK_LIGHT_COLOR * (blk_curve * 1.18);
+  // Block light fades as sky light approaches full daylight (vanilla's lightmap saturates
+  // there, so torches barely change sunlit surfaces but fully light up night and caves).
+  let sky_luma = clamp(dot(sky_term, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+  let combined = sky_term + block_term * (1.0 - 0.72 * sky_luma);
+  return combined * face_shade;
+}
+
 fn shade_block(in: VOut, albedo: vec3<f32>) -> vec3<f32> {
   let face = (in.data >> 16u) & 0xFu;
   let flags = (in.data >> 20u) & 0x7u;
@@ -544,9 +613,8 @@ fn shade_block(in: VOut, albedo: vec3<f32>) -> vec3<f32> {
   var n = face_normal(face);
   let is_plant = (flags & 2u) != 0u;
   // Cross-quad plants (grass, flowers, saplings, crops) have no meaningful facing: each block
-  // is two intersecting double-sided sprites, and shading with the canonical face normal makes
-  // one plane brightly sunlit and the other almost black. Treat them like foliage lit from
-  // above so every plane shades identically. Foliage leaves use the same canopy normal.
+  // is two intersecting double-sided sprites. Foliage leaves and plants use an upward canopy
+  // normal for sunlight/shadow sampling so the sprites do not shade against each other.
   if ((flags & 4u) != 0u || is_plant) {
     n = normalize(vec3<f32>(0.22, 1.0, 0.16));
   }
@@ -554,37 +622,24 @@ fn shade_block(in: VOut, albedo: vec3<f32>) -> vec3<f32> {
   let emissive = (flags & 1u) != 0u;
 
   if (adv) {
-    let ndl = dot(n, g.sun_dir.xyz);
-    let sky_curve = pow(sky_l, 1.5);
-    let blk_curve = pow(block_l, 1.5) + block_l * 0.06;
-    // Hemisphere ambient: cool sky fill from above, warm ground bounce from below.
-    let up = n.y * 0.5 + 0.5;
-    let sky_fill = mix(
-      g.ambient.rgb * 0.55 + vec3<f32>(0.035, 0.03, 0.025),
-      g.ambient.rgb * 0.82 + g.sky_zenith.rgb * 0.20,
-      up
-    );
-    let diffuse = clamp((ndl + 0.10) / 1.10, 0.0, 1.0);
-    // Plants never self-shadow: the shadow map's coarse texels on thin intersecting sprites
-    // produce striped dark patches, so they stay sunlit and rely on sky/block light instead.
-    let sh = select(sun_shadow(in.world, n), 1.0, is_plant);
-    let sun_elev = abs(g.sun_dir.xyz.y);
-    let sun_low = 1.0 - smoothstep(0.0, 0.5, sun_elev);
-    // Golden-hour fill: at low sun angles, tint and lift the hemisphere light toward the
-    // warm sunset colour so terrain stays readable and glowing instead of going black.
-    let twilight = clamp(sun_low * (0.30 + 0.70 * g.sun_dir.w), 0.0, 1.0);
-    let sky_fill_tw = mix(sky_fill, sky_fill * 2.4 + g.sun_color.rgb * vec3<f32>(0.90, 0.55, 0.25), twilight * 0.90);
-    // Punchy sun/ambient balance: direct sunlight dominates open surfaces while the
-    // hemisphere fill stays dim (and neutral-warm at golden hour) so cast shadows read.
-    let amb_k = mix(mix(0.90, 0.58, g.sun_dir.w), 1.05, twilight);
-    let direct = g.sun_color.rgb * (pow(diffuse, 1.7) * 1.70) * sky_curve * (0.55 + 0.45 * g.sun_dir.w) * (sh * 0.95 + 0.05);
-    let ambient_term = sky_fill_tw * amb_k;
-    let warm_block = vec3<f32>(1.0, 0.60, 0.30);
-    let block_term = warm_block * (blk_curve * 1.85 + block_l * 0.10);
-    var col = albedo * (ambient_term + direct + block_term);
+    // Vanilla-faithful base light: fixed per-face shading and the day/night + torch
+    // lightmap curves. Cross-quad plants are unshaded like vanilla's "shade": false.
+    let face_shade = select(vanilla_face_shade(face), 1.0, is_plant);
+    var light = vanilla_scene_light(sky_l, block_l, face_shade);
+    // Shadowed sun kicker: brightens sky-exposed surfaces facing the sun and disappears in
+    // cast shadows. Plants are sampled slightly above the sprite so their own thin geometry
+    // never self-shadows, while trees and walls still shade them.
+    if (g.sun_dir.xyz.y > -0.02 && sun_strength() > 0.001) {
+      let shade_world = select(in.world, in.world + vec3<f32>(0.0, 0.35, 0.0), is_plant);
+      let sh = sun_shadow(shade_world, select(n, vec3<f32>(0.0, 1.0, 0.0), is_plant));
+      let sky_curve = pow(clamp(sky_l, 0.0, 1.0), 1.25);
+      let ndl = max(dot(n, g.sun_dir.xyz), 0.0);
+      light = light + sun_tint() * (sun_strength() * sh * (0.30 + 0.70 * ndl) * sky_curve * 0.55);
+    }
+    var col = albedo * light;
     if (emissive) {
-      // Emissive blocks write HDR values (> 1) so the bloom pass picks them up.
-      col = albedo * vec3<f32>(1.28, 1.14, 0.94) * (1.35 + 1.75 * block_l);
+      // Slightly above 1.0 so bright emissive blocks just reach the bloom threshold.
+      col = albedo * vec3<f32>(1.10, 1.04, 0.92);
     }
     return apply_fog(col, in.world);
   }
@@ -677,10 +732,20 @@ fn fs_water(in: VOut) -> @location(0) vec4<f32> {
   let albedo = tex.rgb * in.color.rgb * water_tint;
   let ndl_w = max(dot(n, g.sun_dir.xyz), 0.0);
   let wsh = sun_shadow(in.world, n);
-  let ambient_term = g.ambient.rgb * (0.11 + 0.89 * sky_l) * (0.82 + 0.18 * n.y) * select(0.92, 0.82, adv);
-  let sun_term = g.sun_color.rgb * ((0.25 + 0.75 * ndl_w) * sky_l) * select(0.75, 0.68, adv) * (0.15 + 0.85 * wsh);
-  let block_term = warm_block * (blk_l * 1.45);
-  let body_light = ambient_term + sun_term + block_term;
+  var body_light: vec3<f32>;
+  if (adv) {
+    // Same vanilla-faithful light model as blocks/entities so water sits correctly in the
+    // scene through sunset and night, plus the shadowed sun kicker on the surface.
+    let sky_term = celestial_light() * (sky_l * 1.03) * (0.82 + 0.18 * n.y);
+    let block_term_a = BLOCK_LIGHT_COLOR * (blk_l * 1.18);
+    let sky_luma_w = clamp(dot(sky_term, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+    let direct_w = sun_tint() * (sun_strength() * wsh * (0.30 + 0.70 * ndl_w) * sky_l * 0.55);
+    body_light = (sky_term + block_term_a * (1.0 - 0.72 * sky_luma_w)) * 0.92 + direct_w;
+  } else {
+    let ambient_term = g.ambient.rgb * (0.11 + 0.89 * sky_l) * (0.82 + 0.18 * n.y) * 0.92;
+    let sun_term = g.sun_color.rgb * ((0.25 + 0.75 * ndl_w) * sky_l) * 0.75 * (0.15 + 0.85 * wsh);
+    body_light = ambient_term + sun_term + warm_block * (blk_l * 1.45);
+  }
   let ripple = 0.5 + 0.5 * sin(ph1 * 0.7 + ph2 * 0.5);
   let body = albedo * body_light * (0.86 + 0.18 * ripple);
 
@@ -756,17 +821,16 @@ fn fs_player(in: PlayerOut) -> @location(0) vec4<f32> {
   let blk_l = in.light.z;
   var light: vec3<f32>;
   if (g.sky_params.z > 0.5) {
-    let sky = pow(sky_l, 1.5);
-    let blk = pow(blk_l, 1.5);
-    let sky_fill = g.ambient.rgb * 0.86 + g.sky_zenith.rgb * 0.16;
+    // Same vanilla-faithful light model as blocks, plus the shadowed sun kicker.
+    let sky = pow(clamp(sky_l, 0.0, 1.0), 1.25);
+    let blk = pow(clamp(blk_l, 0.0, 1.0), 1.35) + blk_l * 0.05;
     let psh = sun_shadow(in.world + vec3<f32>(0.0, 0.6, 0.0), vec3<f32>(0.0, 1.0, 0.0));
-    let sun_low_p = 1.0 - smoothstep(0.0, 0.5, abs(g.sun_dir.xyz.y));
-    let twilight_p = clamp(sun_low_p * (0.30 + 0.70 * g.sun_dir.w), 0.0, 1.0);
-    let sky_fill_p = mix(sky_fill, sky_fill * 2.4 + g.sun_color.rgb * vec3<f32>(0.90, 0.55, 0.25), twilight_p * 0.90);
-    let amb_p = mix(mix(0.90, 0.66, g.sun_dir.w), 1.05, twilight_p);
-    let direct = g.sun_color.rgb * (0.30 + 0.70 * shade) * sky * (0.50 + 0.50 * g.sun_dir.w) * (0.12 + 0.88 * psh) * 1.38;
-    let ambient = sky_fill_p * amb_p * (0.66 + 0.34 * shade) * mix(0.20 + 0.80 * sky, 1.0, twilight_p);
-    light = ambient + direct + vec3<f32>(1.0, 0.62, 0.32) * (blk * 1.75);
+    let sky_term = celestial_light() * (sky * 1.06);
+    let block_term = BLOCK_LIGHT_COLOR * (blk * 1.18);
+    let sky_luma = clamp(dot(sky_term, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+    let base = (sky_term + block_term * (1.0 - 0.72 * sky_luma)) * (0.58 + 0.42 * shade);
+    let direct = sun_tint() * (sun_strength() * psh * (0.30 + 0.70 * shade) * sky * 0.55);
+    light = base + direct;
   } else {
     let sky = pow(sky_l, 1.25);
     let blk = pow(blk_l, 1.35);

@@ -457,6 +457,8 @@ pub struct BreakState {
     pub sent_stop: bool,
     pub abort_sent: bool,
     pub repeat_wait: f32,
+    /// Time until the next block hit sound while mining.
+    pub hit_timer: f32,
 }
 
 /// Synthetic container type used for 'open_horse_screen' (the menu registry only has ids 0..24).
@@ -815,6 +817,8 @@ pub struct Game {
     /// Entity currently under the crosshair (closer than the targeted block).
     pub target_entity: Option<i32>,
     attack_cooldown: f32,
+    /// Horizontal distance walked since the last footstep sound.
+    step_dist: f32,
     particle_rng: u32,
     pub player_infos: HashMap<u128, PlayerInfo>,
     skin_rx: Vec<std::sync::mpsc::Receiver<(u128, u32, u32, Vec<u8>)>>,
@@ -965,6 +969,7 @@ impl Game {
             camera_mode: 0,
             target_entity: None,
             attack_cooldown: 0.0,
+            step_dist: 0.0,
             particle_rng: 0x1234_5678,
             player_infos: HashMap::new(),
             skin_rx: Vec::new(),
@@ -1564,6 +1569,31 @@ impl Game {
         audio.play(short, vol, pitch);
     }
 
+    /// Plays the vanilla UI button click (used for menu, settings and inventory clicks).
+    pub fn play_ui_click(&mut self) {
+        let pitch = 0.95 + self.rand_f() * 0.1;
+        self.play_sound_at("ui.button.click", 0.25, pitch, None);
+    }
+
+    /// Builds the vanilla `block.<type>.<action>` event name for a block state, or None for air
+    /// and fluids.
+    fn block_sound_event(&self, state: u16, action: &str) -> Option<String> {
+        if state == 0 {
+            return None;
+        }
+        let name = self.registry.state_name(state as u32);
+        if name.is_empty() || name.contains("air") || name.contains("water") || name.contains("lava") {
+            return None;
+        }
+        Some(format!("block.{}.{action}", crate::audio::block_sound_type(name)))
+    }
+
+    fn play_block_sound(&self, state: u16, action: &str, volume: f32, pitch: f32, pos: [f32; 3]) {
+        if let Some(ev) = self.block_sound_event(state, action) {
+            self.play_sound_at(&ev, volume, pitch, Some(pos));
+        }
+    }
+
     fn entity_sound_pos(&self, entity_id: i32) -> Option<[f32; 3]> {
         if let Some(j) = &self.join {
             if j.entity_id == entity_id {
@@ -1714,10 +1744,19 @@ impl Game {
                     self.send_packet(play_c2s::TELEPORT_CONFIRM, w.into_inner());
                 }
                 play_s2c::SET_HEALTH => {
+                    let prev = self.health;
                     self.health = r.f32()?;
                     self.food = r.varint()?;
                     let _sat = r.f32()?;
                     self.dead = self.health <= 0.0;
+                    if self.health < prev - 0.01 {
+                        let pitch = 0.9 + self.rand_f() * 0.2;
+                        if self.health <= 0.0 && prev > 0.0 {
+                            self.play_sound_at("entity.player.death", 0.8, pitch, None);
+                        } else {
+                            self.play_sound_at("entity.player.hurt", 0.75, pitch, None);
+                        }
+                    }
                 }
                 play_s2c::SET_EXPERIENCE => {
                     self.xp_bar = r.f32()?;
@@ -2904,7 +2943,12 @@ impl Game {
                     match event {
                         // Block break / block break (no sound): spawn texture fragments.
                         2000 => self.spawn_block_fragments(pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5, data.clamp(0, u16::MAX as i32) as u16, 10, 0.35, 2.2),
-                        2001 => self.spawn_block_fragments(pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5, data.clamp(0, u16::MAX as i32) as u16, 26, 0.45, 3.2),
+                        2001 => {
+                            let st = data.clamp(0, u16::MAX as i32) as u16;
+                            let (cx, cy, cz) = (pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5);
+                            self.spawn_block_fragments(cx, cy, cz, st, 26, 0.45, 3.2);
+                            self.play_block_sound(st, "break", 0.8, 0.8, [cx, cy, cz]);
+                        }
                         // Jukebox play / stop (parrots dance nearby while a song plays).
                         1010 => {
                             if !self.jukebox_songs.contains(&pos) {
@@ -3503,6 +3547,8 @@ impl Game {
         p.sneaking = sneaking;
 
         // Axis-separated movement with collision resolution.
+        let was_on_ground = p.on_ground;
+        let pre_vel_y = p.vel.y;
         let old_pos = p.pos;
         let mut pos = p.pos;
         let mut vel = p.vel;
@@ -3555,6 +3601,24 @@ impl Game {
             0.0
         };
         p.stride_distance += (stride_target - p.stride_distance) * 0.4;
+        // Footsteps and landing thud from the block under the player's feet.
+        if on_ground && !p.in_water && !p.flying {
+            let under = self.get_world_block(pos.x.floor() as i32, (pos.y - 0.2).floor() as i32, pos.z.floor() as i32);
+            if under != 0 {
+                let moved_h = ((pos.x - old_pos.x).powi(2) + (pos.z - old_pos.z).powi(2)).sqrt();
+                self.step_dist += moved_h;
+                if self.step_dist >= 2.0 {
+                    self.step_dist = 0.0;
+                    let pitch = 0.9 + self.rand_f() * 0.2;
+                    let vol = if sneaking { 0.06 } else { 0.15 };
+                    self.play_block_sound(under, "step", vol, pitch, [pos.x, pos.y, pos.z]);
+                }
+                if !was_on_ground && pre_vel_y < -5.5 {
+                    let vol = (0.18 + (-pre_vel_y) * 0.03).min(0.5);
+                    self.play_block_sound(under, "fall", vol, 1.0, [pos.x, pos.y, pos.z]);
+                }
+            }
+        }
         // Vanilla FOV multiplier smoothing: sprinting 1.15x, flying 1.10x.
         self.prev_fov_multiplier = self.fov_multiplier;
         let fov_target = if p.flying {
@@ -4075,6 +4139,8 @@ impl Game {
                 self.send_packet(play_c2s::SWING, sw.into_inner());
                 self.attack_cooldown = 0.42;
                 self.swing_anim = 0.35;
+                let pitch = 0.85 + self.rand_f() * 0.3;
+                self.play_sound_at("entity.player.attack.strong", 0.55, pitch, None);
             }
         }
 
@@ -4094,6 +4160,15 @@ impl Game {
                 br.elapsed += dt;
                 let current_state = self.get_world_block(br.x, br.y, br.z);
                 let gone = current_state == 0 || (self.creative && br.sent_stop);
+                // Repeated block "hit" thumps while mining (vanilla every 4 ticks, pitch ~0.5).
+                if !br.sent_stop && primary && current_state != 0 {
+                    br.hit_timer -= dt;
+                    if br.hit_timer <= 0.0 {
+                        br.hit_timer = 0.22;
+                        let pitch = 0.5 + self.rand_f() * 0.12;
+                        self.play_block_sound(current_state, "hit", 0.24, pitch, [br.x as f32 + 0.5, br.y as f32 + 0.5, br.z as f32 + 0.5]);
+                    }
+                }
                 // Vanilla calls swingHand while block breaking is active; swingHand restarts
                 // the 6-tick swing at its half-way point, so the hand keeps punching until the
                 // block breaks (full swing is 0.35 in swing_anim units, half is 0.175).
@@ -4111,7 +4186,7 @@ impl Game {
                 } else if br.sent_stop {
                     br.repeat_wait -= dt;
                     if br.repeat_wait <= 0.0 || gone {
-                        br = BreakState { x: br.x, y: br.y, z: br.z, face: br.face, elapsed: 0.0, total: 0.0, sent_stop: true, abort_sent: false, repeat_wait: 0.0 };
+                        br = BreakState { x: br.x, y: br.y, z: br.z, face: br.face, elapsed: 0.0, total: 0.0, sent_stop: true, abort_sent: false, repeat_wait: 0.0, hit_timer: 0.0 };
                         // drop state; a new block will be started below if still holding
                     } else {
                         self.breaking = Some(br);
@@ -4148,6 +4223,7 @@ impl Game {
                         sent_stop: false,
                         abort_sent: false,
                         repeat_wait: 0.0,
+                        hit_timer: 0.0,
                     });
                     self.swing_anim = 0.3;
                 }

@@ -35,7 +35,7 @@ inside the client rather than being bolted on after the fact.
 | --- | --- |
 | ![Singleplayer](docs/singleplayer.png) | ![Microsoft sign-in](docs/auth.png) |
 
-| Remote players (vanilla skins + name tags) | Server light at midnight (glowstone, lanterns, torches) |
+| Remote players (vanilla skins + name tags) | Advanced Lighting at night (glowstone, torches, vanilla lightmap) |
 | --- | --- |
 | ![Remote player](docs/players.png) | ![Lighting](docs/lighting.png) |
 
@@ -97,8 +97,9 @@ inside the client rather than being bolted on after the fact.
   player list updates (name, latency, game mode, skin property), respawn and the death screen.
 - **World packets:** `level_chunk_with_light` paletted containers + sky/block light nibble arrays, `update_light`,
   `block_update`, `section_blocks_update` (1.21.1 section packing), chunk unloads, chunk cache radius/center.
-- **Sound packets:** `sound` and `sound_entity` (holder-encoded sound events with positional attenuation), fed to the
-  audio engine.
+- **Sound packets & effects:** `sound` and `sound_entity` (holder-encoded sound events with positional attenuation), plus
+  client-side vanilla events: block break (`level_event` 2001), mining hit thumps, footsteps and landing sounds,
+  attack swings, player hurt/death and UI button clicks, all fed to the audio engine.
 - **Entity packets:** `add_entity` (including spawn data for falling blocks, boats, ...), `add_experience_orb`,
   `remove_entities`, `teleport_entity`, relative move/rotate packets, `entity_head_rotation`, `set_entity_motion`,
   `set_entity_data` (flags, item stacks, villager data, variant registries, poses, slime sizes, sheep wool, shulker
@@ -145,20 +146,25 @@ inside the client rather than being bolted on after the fact.
   shaded bases, forward-scattering silver lining, warm dawn/dusk glow, distance aerial perspective and early ray
   termination. Fixed mid-step sampling keeps the result free of per-pixel ray-jitter grain. When the toggle is off the
   shader takes the fast path and the 3D volume is never generated.
-- **Advanced lighting (optional, off by default):** a separate HDR lighting path selected in Graphics & HUD:
+- **Advanced lighting (optional, off by default):** a separate HDR path selected in Graphics & HUD that keeps
+  Minecraft's own lighting palette and layers depth and sun shadows on top:
   **2048² `Depth32Float` sun shadow map** rendered each frame from the sun's point of view in a depth-only pass
   (alpha-tested cutout foliage casts shadows; only chunks near the view position are drawn; disabled at night), sampled
   with 3×3 percentage-closer filtering in the block, cutout, water, player and entity shaders with a soft border fade.
-  Cross-quad plants (grass, flowers, saplings, crops) are shaded as foliage lit from above so their intersecting
-  sprites shade evenly instead of one plane going black, and they skip the shadow-map lookup (no self-shadow stripes),
-  while still casting crisp shadows onto the ground. Sunlight dominates open surfaces while a dim hemisphere sky/ground
-  fill keeps cast shadows clearly readable; golden
-  hour adds a warm twilight fill, warm block light follows a physically-inspired curve for torches/glowstone/lava,
-  sun diffuse is soft-wrapped, and the HUD shows HDR emissive blocks, a layered HDR sun disc + halo with sunset azimuth
-  glow and a pale moon/starfield, sun-tinted fog/aerial perspective, a richer animated water shader (deep blue-green
-  body, Fresnel sky reflection, 4-swell wave normals, HDR shadowed sun glitter), a quarter-resolution bright-pass +
-  separable Gaussian bloom chain (only encoded when enabled), and a luminance-preserving filmic shoulder tonemap with
-  saturation/contrast grading and a subtle vignette in the blit. The default path keeps the original look and cost.
+  - *Vanilla-faithful base light:* fixed per-face brightness (top 1.0, north/south 0.8, west/east 0.6, bottom 0.5),
+    the vanilla sky-light / block-light curves and a celestial light colour calibrated so a fully sky-lit surface renders
+    at ~1.0 (its vanilla texture colour): neutral daylight, dim blue night, warm golden-hour tint. Block light is warm
+    and additive but fades out where sky light is already at full daylight, matching how vanilla torches barely change
+    sunlit blocks while lighting up caves and night.
+  - *Soft sun shadows:* a modest sunlight kicker brightens sky-exposed surfaces facing the sun and disappears inside
+    cast shadows, so shaded areas keep their vanilla brightness instead of going black. Cross-quad plants (grass,
+    flowers, saplings, crops) are unshaded like vanilla's `shade: false`, sample the shadow map slightly above the
+    sprite (no striped self-shadowing) and still cast shadows onto the ground.
+  - *Sky, emissives and post:* sunrise/sunset is a warm horizon band toward the sun's azimuth with a deep blue/violet
+    upper sky; the HDR sun disc/halo and moon/starfield can bloom; emissive blocks are pushed slightly above 1.0 for a
+    faint bloom glow; bloom is a quarter-resolution bright-pass + separable Gaussian (one blur iteration on integrated
+    GPUs); the blit applies exposure and a luminance-preserving shoulder tonemap only (no saturation, contrast or
+    vignette grade), so below the shoulder knee the output is the raw scene colour like the default path.
 - **Real server lighting:** sky-light and block-light nibble arrays from chunk and light-update packets are decoded for
   every section, sampled per vertex with smooth lighting + ambient occlusion, and shaded with a sky curve plus warm
   block light (torches, lanterns, glowstone, lava) in the fragment shader. Dark caves and moonlit nights fall out of
@@ -278,7 +284,7 @@ inside the client rather than being bolted on after the fact.
   are rendered with the same system as remote players.
 - Baked ambient occlusion, hidden-face culling, translucent water with wave normals, Fresnel reflection and sun
   glitter, underwater flag, procedural sky with HDR sun/moon, stars, drifting fast or optional Perlin-Worley
-  volumetric clouds, sun-tinted fog, emissive blocks, foliage lighting and the optional HDR/shadow-map/bloom/filmic
+  volumetric clouds, sun-tinted fog, emissive blocks, foliage lighting and the optional HDR/shadow-map/bloom/tonemap
   post-processing path (Graphics & HUD → Advanced Lighting).
 
 ### Singleplayer worlds
@@ -362,14 +368,22 @@ inside the client rather than being bolted on after the fact.
 
 ### Sound effects
 - Vanilla sound events are resolved through the official 1.21.1 sound-event registry (embedded, generated from the
-  data generator's `registries.json`) and `sounds.json` + OGG Vorbis clips downloaded on demand from Mojang's asset
-  index/CDN and cached under the data directory.
+  data generator's `registries.json`) and `sounds.json` + OGG Vorbis clips downloaded on demand and cached under the
+  data directory. Objects are fetched from Mojang's hash-addressed asset CDN first; because that host currently
+  answers 404 for many 1.21.1 sound objects, RustCraft then falls back to community mirrors of the official asset
+  index (`InventivetalentDev/minecraft-assets` via raw.githubusercontent.com and jsDelivr). Every downloaded clip is
+  verified against the official index SHA-1 before it is decoded or cached.
 - Playback is decoded in-process with `lewton` and mixed on a `cpal` output stream (dedicated loader + mixer threads),
   with distance attenuation, master volume in `Graphics & HUD` and variant/weight selection, including `type: event`
-  redirects.
-- If the sound files cannot be fetched (offline, or the asset CDN is unreachable), RustCraft falls back to a small
+  redirects and fallback sound types for crops/buds.
+- Client-side events use the real clips too: block break (from `level_event` 2001, mapped from the block's vanilla
+  sound type: stone, wood, grass, gravel, sand, glass, wool, metal, snow, deepslate, copper, ...), repeated block hit
+  thumps while mining, footsteps and landing sounds from the block underfoot, attack swings, local player hurt/death
+  and menu/overlay UI clicks (`ui.button.click`). Server-sent `sound`/`sound_entity` packets cover entities, doors,
+  chests, note blocks, pickups and everything else the server announces.
+- If the sound files cannot be fetched (offline, or all sources are unreachable), RustCraft falls back to a small
   procedural synthesizer for common events (block break/place/step, clicks, hurt, pickups/level-up, explosions, water,
-  eating...) so the game is never silent. Music is not implemented.
+  eating...) so the game is never silent. Music discs/background music are not implemented.
 
 ### The built-in optimizer
 RustCraft's optimizer is not a wrapper around another launcher — every feature is part of its own engine:
@@ -384,7 +398,7 @@ RustCraft's optimizer is not a wrapper around another launcher — every feature
 | **Dynamic resolution scaling** | Engine-native render-scale adjustment (0.50×–1.00×) targeting a configurable FPS goal, followed by a contrast-adaptive sharpening blit. HUD stays native. |
 | **Adaptive render distance** | In Performance mode, sustained frame overruns trim the visible chunk radius (with recovery hysteresis) without touching the server. |
 | **Cloud modes** | Fast clouds sample the vanilla `clouds.png` cell grid with a DDA (3–5 steps through the 4-block slab for typical sky pixels; at most 28 on integrated GPUs; a single shader branch skips them entirely when clouds are off). Realistic Clouds lazily builds a 96³ Perlin-Worley volume once, marches 64 steps (36 on integrated GPUs) through the cumulus deck with three-probe lighting and early termination, and costs nothing when disabled. |
-| **Optional HDR pipeline** | The default scene target is 8-bit sRGB (`Rgba8UnormSrgb`), so the default blit only reads 4 bytes/pixel and the optional bloom/shadow passes are never encoded. Advanced Lighting switches the target to linear `Rgba16Float` and adds a depth-only sun shadow pass (2048², or 1024² on integrated GPUs; nearby chunks only, disabled below ~2° sun elevation), quarter-resolution bloom (two blur iterations, one on integrated GPUs) and a tonemap/grade in the blit. Both optional features default to off. |
+| **Optional HDR pipeline** | The default scene target is 8-bit sRGB (`Rgba8UnormSrgb`), so the default blit only reads 4 bytes/pixel and the optional bloom/shadow passes are never encoded. Advanced Lighting switches the target to linear `Rgba16Float`, uses the vanilla-faithful light model (fixed face shading, sky/block lightmap curves, warm torches, twilight palette), and adds a depth-only sun shadow pass (2048², or 1024² on integrated GPUs; nearby chunks only, disabled below ~2° sun elevation), a soft shadowed sun kicker, quarter-resolution bloom (two blur iterations, one on integrated GPUs; subtle strength, output stays vanilla-coloured) and a shoulder tonemap in the blit with no colour grade. Both optional features default to off. |
 | **Optimizer modes** | Quality, Balanced and Performance presets on the main menu and in-game. |
 | **Live telemetry** | Responsive FPS (last ~0.35 s window, so the HUD reading reacts right away; the debug overlay also shows the long-window average), average/p99 frame time, mesh timings, per-frame visible/culled chunks, draw calls, triangle split (opaque/cutout/water/players), GPU mesh memory and an optimizer action log. |
 
@@ -528,7 +542,7 @@ src/
   main.rs              CLI, jar discovery (data-dir cache, --client-jar, env, .minecraft), diagnostics
   app.rs               winit ApplicationHandler, pointer capture, input, egui/wgpu frame loop, setup-mode handoff
   launcher.rs          first-run setup / launcher: downloads the official 1.21.1 client jar from Mojang (progress, SHA-1), setup screen
-  audio.rs             sound event table, asset-index/CDN download, Vorbis decode, mixer, synth fallback
+  audio.rs             sound event table, asset-index/object downloader with CDN + mirror fallback and SHA-1 verification, block sound-type mapping, Vorbis decode, mixer, synth fallback
   ui.rs                server list, Microsoft sign-in modal, HUD, boss bars, scoreboard, titles, chat,
                        survival/creative inventory, sign editor, book editor/viewer, Settings (Performance,
                        Graphics & HUD, Account/username, Controls, About & updates) from menu or in-game pause
@@ -570,10 +584,10 @@ src/
     vanim.rs           vanilla keyframe animation data (vanilla_anims.bin) + AnimationHelper-compatible evaluator (linear/Catmull-Rom cubic)
     entities.rs        dropped/held item meshes, mob definition table (101 vanilla layers, textures, scales, armor prefixes), armor ids
     particles.rs       procedural particle sprites + block-fragment billboards
-    shader.wgsl        sky (vanilla cell clouds via clouds.png DDA + optional Perlin-Worley volumetric ray-march), HDR sun/moon, PCF sun-shadow lookup, block shading (default + advanced HDR path; foliage/plant canopy lighting), cutout/item atlas, water (waves/Fresnel/shadows), player shader
+    shader.wgsl        sky (vanilla cell clouds via clouds.png DDA + optional Perlin-Worley volumetric ray-march), HDR sun/moon, PCF sun-shadow lookup, vanilla-faithful light model (default + advanced path, fixed face shading, canopy/plant lighting), cutout/item atlas, water (waves/Fresnel/shadows), player shader
     shadow.wgsl        sun shadow map depth-only pass (opaque + alpha-tested cutout chunks)
     text.wgsl          in-world sign text glyph quads sampled from the vanilla ascii.png font sheet
-    blit.wgsl          fullscreen sharpen/upscale blit, bloom composite, filmic shoulder tonemap + grade
+    blit.wgsl          fullscreen sharpen/upscale blit, bloom composite, luminance-preserving shoulder tonemap (no colour grade)
     post.wgsl          quarter-resolution bloom bright-pass extract + separable Gaussian blur passes
 resources/
   registry.json        generated block-state table, block metadata and item IDs for 1.21.1
@@ -616,8 +630,9 @@ Done so far toward that goal: singleplayer worlds (real vanilla worldgen through
 first-person hand rendering (`HeldItemRenderer` arm/held-item transforms, equip dip, swing and view bobbing),
 sprinting (state machine, FOV boost, dust particles, server sync), offhand swap/use, item dropping, client-side
 sky/block relighting on block edits, local dropped-item physics, continuous mining swing, improved water shading,
-optional Perlin-Worley volumetric clouds and an optional shader-style lighting path (2048² PCF sun shadow map,
-HDR sky/fog/lighting, bloom, filmic tonemap), a Windows setup installer with GitHub Releases auto-updates,
+optional Perlin-Worley volumetric clouds and an optional shader-style lighting path (vanilla-faithful light model,
+2048² PCF sun shadow map with soft sun shadows, HDR sky/fog, subtle bloom, shoulder tonemap), a Windows setup
+installer with GitHub Releases auto-updates,
 a built-in first-run launcher/setup screen that downloads the official Minecraft 1.21.1 client jar from Mojang
 (progress, SHA-1 check, cached in the data folder; `--download-assets` for headless use),
 third-person camera with
@@ -681,8 +696,9 @@ cartography, smithing, stonecutter, loom, villager trading, beacon, lectern, hor
   (`potion_contents`), written/writable books, shulker/bundle contents, custom `tool` rules, `can_place_on`/`can_break`
   block predicates and more; the custom-name, book and banner-layer components are decoded for the UI. Item *rendering*
   does not yet show trims, glint, dyed leather or potion colours.
-- **Audio:** sound effects rely on Mojang's asset CDN serving the 1.21.1 sound objects (in the development sandbox that host
-  returned 404, so the procedural fallback was exercised instead). Music tracks are not played.
+- **Audio:** sound effects are real vanilla OGG Vorbis clips, downloaded on demand from the official asset CDN with a
+  verified community-mirror fallback (the official object host currently returns 404 for many objects) and cached
+  under `audio/objects` in the data folder. Music discs/background music are not played.
 - **Microsoft sign-in:** device-code issuance and the UI were verified against Microsoft's live endpoint; the final token
   exchange requires an account that owns Minecraft and could not be completed in the sandbox. The OAuth refresh token is
   now stored in `account.json` and used to renew expired sessions silently at startup (the refresh call itself is also
@@ -703,16 +719,15 @@ cartography, smithing, stonecutter, loom, villager trading, beacon, lectern, hor
   deck in 64 steps (36 on integrated GPUs) against a 96³ Perlin-Worley noise volume (built in parallel on first use)
   with three density probes toward the sun, a multi-scattering approximation, fixed-step sampling and early
   termination rather than true multiple scattering or temporal accumulation, so very close clouds look soft and the
-  3D noise still shows some interpolation limits. Advanced Lighting (off by default) is a
-  shader/vertex-lighting pipeline, not a ray tracer: block light colours are fixed warm/cool curves derived from
-  the two light nibbles (no per-source RGB light propagation); sun shadows come from a single 2048² orthographic
-  depth map covering roughly ±96 blocks around the view position (3×3 PCF, border fade, shadows disabled below
-  ~2° sun elevation and beyond the map radius), so distant terrain receives no shadows; shadow casting covers opaque
-  and alpha-tested cutout chunk geometry (not mobs, players or water), and cross-quad plants are lit from above
-  without receiving shadow-map shadows; bloom is a screen-space quarter-resolution
-  Gaussian chain, and tonemapping/grading happen in the blit pass. Water shading uses analytic scrolling wave normals
-  and a procedural Fresnel sky reflection rather than world-space screen-space reflections or vanilla's exact fluid
-  mesh animation.
+  3D noise still shows some interpolation limits. Advanced Lighting (off by default) is a shader/vertex-lighting
+  pipeline, not a ray tracer: the base lighting follows vanilla's lightmap curves and fixed face shading, while
+  sun shadows only remove a soft sunlight boost from a single 2048² orthographic depth map covering roughly ±96 blocks
+  around the view position (3×3 PCF, border fade, shadows disabled below ~2° sun elevation and beyond the map radius),
+  so distant terrain receives no shadows; shadow casting covers opaque and alpha-tested cutout chunk geometry (not
+  mobs, players or water), and cross-quad plants sample the shadow map slightly above the sprite so they do not
+  self-shadow; bloom is a subtle screen-space quarter-resolution Gaussian chain and the blit applies only exposure and
+  a shoulder tonemap. Water shading uses analytic scrolling wave normals and a procedural Fresnel sky reflection
+  rather than world-space screen-space reflections or vanilla's exact fluid mesh animation.
 - **Auto-updates & installer:** Windows only. The updater checks the public GitHub Releases API without a token (60
   requests/hour per IP, so shared NATs can occasionally get a rate-limit error; the UI just reports the check
   failed and can retry) and has no prerelease channels or delta updates. The installer is not code-signed yet, so

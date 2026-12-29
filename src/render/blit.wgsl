@@ -1,8 +1,8 @@
 // Blits the offscreen HDR scene to the swapchain with a lightweight contrast-adaptive
 // sharpen pass so lower render scales stay readable. When Advanced Lighting is enabled the
-// blit also composites the bloom buffer and applies exposure, a luminance-preserving filmic
-// shoulder curve (keeps hue/saturation while soft-clipping HDR highlights) and a gentle
-// filmic grade. The swapchain target is sRGB, so the hardware encodes linear output.
+// blit also composites the bloom buffer and applies exposure plus a luminance-preserving
+// filmic shoulder curve (below the knee the colour is left untouched, so the palette matches
+// the default path). The swapchain target is sRGB, so the hardware encodes linear output.
 
 struct VOut {
   @builtin(position) clip: vec4<f32>,
@@ -58,18 +58,12 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let lum = max(dot(scene, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
     let mapped = shoulder(lum);
     var gcol = scene * (mapped / lum);
-    // Soft highlight desaturation as luminance climbs into the HDR range.
-    let hi = clamp((lum - 1.0) * 0.22, 0.0, 0.35);
+    // Soft highlight desaturation as luminance climbs into the HDR range. No contrast,
+    // saturation or vignette grade: below the shoulder knee the output is the scene colour,
+    // so the advanced path keeps the same vanilla palette as the default path.
+    let hi = clamp((lum - 1.05) * 0.16, 0.0, 0.28);
     gcol = mix(gcol, vec3<f32>(mapped), hi);
-    // Gentle filmic grade: saturation lift, S-curve contrast and a subtle vignette.
-    let l2 = dot(gcol, vec3<f32>(0.2126, 0.7152, 0.0722));
-    gcol = mix(vec3<f32>(l2), gcol, 1.12);
-    gcol = clamp(gcol, vec3<f32>(0.0), vec3<f32>(1.0));
-    gcol = mix(gcol, gcol * gcol * (3.0 - 2.0 * gcol), 0.16);
-    let v = in.uv - vec2<f32>(0.5);
-    let vig = clamp(1.0 - dot(v, v) * 0.22, 0.80, 1.0);
-    gcol = gcol * vig;
-    return vec4<f32>(gcol, 1.0);
+    return vec4<f32>(clamp(gcol, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
   }
 
   return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

@@ -55,7 +55,9 @@ pub fn sky_env(day_time: i64) -> SkyEnv {
     let elev = a.sin();
     let sun = crate::math::v3(a.cos(), elev, 0.34).normalized();
     let daylight = smoothstep(-0.10, 0.22, elev);
-    let warm = 1.0 - smoothstep(0.05, 0.52, elev.abs());
+    // Golden-hour warmth only close to the horizon: at 15°+ sun elevation the sky is already
+    // blue, so mornings/afternoons do not pick up a lavender/pink cast.
+    let warm = 1.0 - smoothstep(0.02, 0.34, elev.abs());
     let star_visibility = 1.0 - smoothstep(-0.25, 0.02, elev);
 
     let day_zen = lin(0x3f7de0);
@@ -67,8 +69,11 @@ pub fn sky_env(day_time: i64) -> SkyEnv {
 
     let mut zenith = mix3(night_zen, day_zen, daylight);
     let mut horizon = mix3(night_hor, day_hor, daylight);
-    zenith = mix3(zenith, set_zen, warm * 0.55 * smoothstep(-0.15, 0.1, elev));
-    horizon = mix3(horizon, set_hor, warm * 0.85 * smoothstep(-0.15, 0.12, elev));
+    // Warm twilight colour holds on for a while after sunset / before sunrise, giving the
+    // vanilla deep-blue-zenith to orange-horizon sunset gradient instead of a hard dark cut.
+    let twilight_gate = smoothstep(-0.30, -0.02, elev);
+    zenith = mix3(zenith, set_zen, warm * 0.48 * twilight_gate);
+    horizon = mix3(horizon, set_hor, warm * 0.72 * twilight_gate);
 
     let day_sun = [1.0f32, 0.94, 0.84];
     let set_sun = [1.0f32, 0.58, 0.32];
